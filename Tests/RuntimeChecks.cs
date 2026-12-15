@@ -177,6 +177,23 @@ internal static class RuntimeChecks
         Invoke(loaded, "OnDisable");
 
         Player.Instance = new(); WorldInfoManager.Instance.Owned = true; TileTags.Roofed = false;
+        loaded = Load(stage: 2);
+        loaded.OnInteract(Player.Instance.gameObject);
+        var staleHarvest = Player.Instance.Success!;
+        Player.Instance.Finished!(); staleHarvest();
+        check(Player.Instance.worldInventory.inventory.Items.Count == 0 && Read<int>(loaded, "stageIndex") == 2,
+            "cancelled delayed harvest cannot complete from a stale success callback");
+        loaded.OnInteract(Player.Instance.gameObject);
+        var previousPlayer = Player.Instance;
+        Player.Instance = new(); previousPlayer.Success!();
+        check(Player.Instance.worldInventory.inventory.Items.Count == 0 && Read<int>(loaded, "stageIndex") == 2,
+            "a pending harvest cannot deliver to a different player after world replacement");
+        loaded = Load(stage: 1); Invoke(loaded, "BeginDestroyInteraction");
+        Invoke(loaded, "Advance", definition, 3d, GrowableGrowthReason.Growth);
+        Player.Instance.Success!();
+        check(!loaded.gameObject.Destroyed && Read<int>(loaded, "stageIndex") == 2,
+            "a plant ripening while uprooting is pending is not accidentally destroyed");
+        Player.Instance = new();
         var seed = new Item(); var seedInventory = new Inventory(); seedInventory.TryAddItem(seed);
         var behavior = new ItemComponent_CustomGrowableSeed(definition.QualifiedId) { item = seed };
         behavior.OnUse(); behavior.OnUse();

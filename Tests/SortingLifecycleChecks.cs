@@ -89,6 +89,38 @@ internal static class SortingLifecycleChecks
                 "stage sorting matches native YSorter at Y=" + y);
         }
         Invoke(sample, "OnDisable");
+        ActionQueue.Instance = new();
+        var seedStage = definition.stages![0]; var readyStage = definition.stages[1];
+        seedStage.WaitingRenderers = new(); readyStage.WaitingRenderers = new();
+        var firstWaiting = CreateInactive(1); var secondWaiting = CreateInactive(2);
+        foreach (var waiting in new[] { firstWaiting, secondWaiting })
+        {
+            waiting.gameObject.SetActive(true); waiting.isActiveAndEnabled = true;
+            Invoke(waiting, "OnEnable"); Invoke(waiting, "Start");
+        }
+        check(seedStage.WaitingRenderers.Count == 2, "only active instances of an unresolved GLB stage wait for its sprite");
+        Invoke(secondWaiting, "OnDisable"); secondWaiting.isActiveAndEnabled = false;
+        check(seedStage.WaitingRenderers.Count == 1, "disabled plants release their pending GLB renderer");
+        ActionQueue.Instance.Turn();
+        check(seedStage.WaitingRenderers.Count == 0 && readyStage.WaitingRenderers.Count == 1,
+            "growing while a GLB is rendering moves the instance to the correct stage's wait list");
+        var beforeRender = firstWaiting.GetComponent<SpriteRenderer>().sprite;
+        seedStage.FinishRender(new Sprite());
+        check(firstWaiting.GetComponent<SpriteRenderer>().sprite == beforeRender && seedStage.WaitingRenderers == null,
+            "late art completion cannot replace the art of an advanced plant");
+        var rendered = new Sprite(); readyStage.FinishRender(rendered);
+        check(firstWaiting.GetComponent<SpriteRenderer>().sprite == rendered && readyStage.WaitingRenderers == null,
+            "GLB completion updates the waiting renderer and releases the wait list");
+        secondWaiting.isActiveAndEnabled = true; Invoke(secondWaiting, "OnEnable");
+        check(secondWaiting.GetComponent<SpriteRenderer>().sprite == seedStage.RuntimeSprite,
+            "a previously disabled plant picks up the completed GLB on reactivation");
+        seedStage.WaitingRenderers = new(); secondWaiting.RefreshArt(definition.QualifiedId);
+        secondWaiting.PrepareForRemoval();
+        check(seedStage.WaitingRenderers.Count == 0, "removing a plant detaches pending GLB state before deferred destruction");
+        var fallback = seedStage.RuntimeSprite; seedStage.FinishRender(null);
+        check(seedStage.WaitingRenderers == null && seedStage.RuntimeSprite == fallback,
+            "failed rendering keeps its fallback sprite and releases pending references");
+        Invoke(firstWaiting, "OnDisable"); Invoke(secondWaiting, "OnDisable");
         GrowableRegistry.Definitions.Remove(definition.QualifiedId);
     }
 }

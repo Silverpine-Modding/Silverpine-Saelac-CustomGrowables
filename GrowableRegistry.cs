@@ -21,7 +21,10 @@ internal static class GrowableRegistry
         new(StringComparer.OrdinalIgnoreCase);
     private static readonly Dictionary<string, Sprite> CustomSprites =
         new(StringComparer.OrdinalIgnoreCase);
+    private static readonly Dictionary<string, List<CustomItemInfo>> WaitingForHarvest =
+        new(StringComparer.OrdinalIgnoreCase);
     private static Dictionary<string, Sprite>? baseGameSprites;
+    private static string[]? baseGameSpriteNames;
     private static GameObject? nativeTreeRenderTemplate;
     private static bool warnedMissingTreeRenderTemplate;
 
@@ -30,7 +33,7 @@ internal static class GrowableRegistry
     internal static IReadOnlyList<string> GetBaseGameSpriteNames()
     {
         baseGameSprites ??= BuildBaseGameSpriteCatalog();
-        return baseGameSprites.Keys
+        return baseGameSpriteNames ??= baseGameSprites.Keys
             .OrderBy(value => value, StringComparer.OrdinalIgnoreCase)
             .ToArray();
     }
@@ -63,13 +66,17 @@ internal static class GrowableRegistry
 
     internal static void RegisterAll(IReadOnlyList<CustomItemInfo> items)
     {
+        var packs = new GrowablePackIndex();
         foreach (CustomItemInfo item in items)
         {
             if (ById.ContainsKey(item.QualifiedId))
                 continue;
             try
             {
-                RegisterItem(item);
+                var extension = packs.Find(item.SourceJsonPath, item.PackId, item.ItemId);
+                if (extension != null)
+                    RegisterItem(item, extension.ToObject<GrowableDefinition>() ??
+                        throw new InvalidDataException("The growable extension is not a JSON object."));
             }
             catch (Exception exception)
             {
@@ -78,6 +85,14 @@ internal static class GrowableRegistry
                     $"'{item.SourceJsonPath}': {exception}");
             }
         }
+    }
+
+    internal static void RegisterLate(CustomItemInfo item)
+    {
+        var retry = new List<CustomItemInfo> { item };
+        if (WaitingForHarvest.Remove(item.QualifiedId, out var byId)) retry.AddRange(byId);
+        if (WaitingForHarvest.Remove(item.DisplayName, out var byName)) retry.AddRange(byName);
+        RegisterAll(retry);
     }
 
     internal static bool TryGet(
@@ -90,13 +105,9 @@ internal static class GrowableRegistry
         if (CustomItemApi.TryCreateItem(identifier, out item))
             return true;
 
-        Item? template = ItemLibrary.Items.FirstOrDefault(candidate =>
-            candidate != null && string.Equals(
-                candidate.name,
-                identifier,
-                StringComparison.OrdinalIgnoreCase));
-        if (template != null)
+        foreach (Item template in ItemLibrary.Items)
         {
+            if (template == null || !string.Equals(template.name, identifier, StringComparison.OrdinalIgnoreCase)) continue;
             item = template.DeepClone();
             return true;
         }
@@ -118,35 +129,30 @@ internal static class GrowableRegistry
         try
         {
             instance.GetComponent<CustomGrowable>().SetSeedQuality(quality);
-            // Allocate before removing existing plants. This inactive instance
-            // has not registered with Turfs yet.
-            if (definition.replaceExistingPlants)
-            {
-                foreach (GameObject existing in Turfs.GetTurfGameObjects(position))
-                {
-                    CustomGrowable? growable = existing.GetComponent<CustomGrowable>();
-                    if (growable != null) growable.PrepareForRemoval();
-                }
-                PlayerAbility_Construct.DestroyPlantAtPosition(position);
-            }
-            if (!instance.activeSelf) instance.SetActive(true);
+            return instance;
         }
         catch { UnityEngine.Object.Destroy(instance); throw; }
-        return instance;
     }
 
-    private static void RegisterItem(CustomItemInfo itemInfo)
+    // The new instance remains inactive and unregistered until the inventory
+    // confirms the debit. In particular, a rejected debit must not erase a crop.
+    internal static void CommitPlant(GameObject instance, GrowableDefinition definition, Vector2Int position)
     {
-        string? json = CustomItemApi.GetItemExtensionJson(
-            itemInfo.QualifiedId,
-            "growable");
-        if (string.IsNullOrWhiteSpace(json))
-            return;
+        if (definition.replaceExistingPlants)
+        {
+            foreach (GameObject existing in Turfs.GetTurfGameObjects(position))
+            {
+                if (existing == null) continue;
+                CustomGrowable? growable = existing.GetComponent<CustomGrowable>();
+                if (growable != null) growable.PrepareForRemoval();
+            }
+            PlayerAbility_Construct.DestroyPlantAtPosition(position);
+        }
+        if (!instance.activeSelf) instance.SetActive(true);
+    }
 
-        GrowableDefinition definition =
-            JsonConvert.DeserializeObject<GrowableDefinition>(json!) ??
-            throw new InvalidDataException(
-                "The growable extension is not a JSON object.");
+    private static void RegisterItem(CustomItemInfo itemInfo, GrowableDefinition definition)
+    {
         string qualifiedId = itemInfo.QualifiedId;
         string? seedConflict = SeedCompatibility.FindConflict(itemInfo.Template);
         if (seedConflict != null)
@@ -159,12 +165,13 @@ internal static class GrowableRegistry
         definition.PrefabName = CreatePrefabName(qualifiedId);
 
         Plugin.Log.LogInfo($"Preparing growable '{qualifiedId}'.");
-        ValidateHarvestItems(definition);
+        ValidateHarvestItems(definition, itemInfo);
         SerializablePrefabRegistration? registration = null;
         List<int> pendingGlbStages;
+        var newImages = new List<string>();
         try
         {
-            pendingGlbStages = ResolveSprites(definition, itemInfo.GetSprite());
+            pendingGlbStages = ResolveSprites(definition, itemInfo, newImages);
             definition.Template = CreateTemplate(definition);
             registration = SerializablePrefabs.Register(
                 Plugin.PluginGuid,
@@ -189,6 +196,12 @@ internal static class GrowableRegistry
             else if (definition.Template != null) UnityEngine.Object.Destroy(definition.Template);
             foreach (Sprite sprite in definition.OwnedSprites) UnityEngine.Object.Destroy(sprite);
             foreach (Texture2D texture in definition.OwnedTextures) UnityEngine.Object.Destroy(texture);
+            foreach (string path in newImages)
+            {
+                if (!CustomSprites.Remove(path, out Sprite image) || image == null) continue;
+                UnityEngine.Object.Destroy(image.texture);
+                UnityEngine.Object.Destroy(image);
+            }
             throw;
         }
 
@@ -201,7 +214,7 @@ internal static class GrowableRegistry
 
     private static List<int> ResolveSprites(
         GrowableDefinition definition,
-        Sprite fallback)
+        CustomItemInfo owner, List<string> newImages)
     {
         var pendingGlbStages = new List<int>();
         for (int index = 0; index < definition.stages!.Count; index++)
@@ -216,7 +229,7 @@ internal static class GrowableRegistry
             {
                 stage.RuntimeSprite = CreateStageVisual(LoadCustomSprite(
                     stage.image!,
-                    definition.QualifiedId + ":stage:" + index), stage, definition.scale);
+                    definition.QualifiedId + ":stage:" + index, newImages), stage, definition.scale);
                 definition.OwnedSprites.Add(stage.RuntimeSprite);
             }
             else if (TryLoadGlbStageCache(
@@ -241,7 +254,8 @@ internal static class GrowableRegistry
                         "distributing the cache-only pack.");
                 stage.RuntimeSprite = index > 0
                     ? definition.stages[index - 1].RuntimeSprite
-                    : fallback;
+                    : owner.GetSprite();
+                stage.WaitingRenderers = new HashSet<SpriteRenderer>();
                 pendingGlbStages.Add(index);
             }
         }
@@ -304,14 +318,16 @@ internal static class GrowableRegistry
                     spriteName,
                     stage.CacheSuffix(index));
                 Sprite adjusted = AdjustOwnedGlbSprite(rendered, definition, stage);
-                stage.RuntimeSprite = adjusted;
-                RefreshDefinitionArt(definition, index, adjusted);
+                stage.FinishRender(adjusted);
+                if (index == 0 && definition.Template != null)
+                    definition.Template.GetComponent<SpriteRenderer>().sprite = adjusted;
                 Plugin.Log.LogInfo(
                     $"Rendered one-direction GLB sprite for growable " +
                     $"'{definition.QualifiedId}' stage {index}.");
             }
             catch (Exception exception)
             {
+                stage.FinishRender(null);
                 Plugin.Log.LogError(
                     $"Could not render GLB sprite for growable " +
                     $"'{definition.QualifiedId}' stage {index}; its current " +
@@ -340,6 +356,7 @@ internal static class GrowableRegistry
             StageArtIdentity.ShiftPivot(pixelPivot.y, source.rect.height, ppu, scale, stage.offsetY));
         Sprite adjusted = Sprite.Create(
             source.texture, source.rect, pivot, ppu, 0, SpriteMeshType.FullRect);
+        if (adjusted == null) throw new InvalidDataException("Unity could not create the stage visual.");
         adjusted.name = source.name;
         return adjusted;
     }
@@ -360,16 +377,18 @@ internal static class GrowableRegistry
     internal static void ValidateReferences(GrowableDefinition definition)
     {
         ValidateHarvestItems(definition);
-        foreach (GrowableStageDefinition stage in definition.stages!)
+        var checkedImages = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        for (int index = 0; index < definition.stages!.Count; index++)
         {
+            var stage = definition.stages[index];
             if (!string.IsNullOrWhiteSpace(stage.sprite)) ResolveBaseGameSprite(stage.sprite!);
-            if (!string.IsNullOrWhiteSpace(stage.anchorSprite)) ResolveBaseGameSprite(stage.anchorSprite!);
-            if (!string.IsNullOrWhiteSpace(stage.image))
+            else if (!string.IsNullOrWhiteSpace(stage.anchorSprite)) ResolveBaseGameSprite(stage.anchorSprite!);
+            if (!string.IsNullOrWhiteSpace(stage.image) && checkedImages.Add(stage.image!))
             {
-                Texture2D texture = new(2, 2);
+                Texture2D texture = new(2, 2, TextureFormat.ARGB32, false);
                 try
                 {
-                    if (!texture.LoadImage(File.ReadAllBytes(stage.image!), false))
+                    if (!texture.LoadImage(File.ReadAllBytes(stage.image!), true))
                         throw new InvalidDataException("Cannot decode stage image: " + stage.image);
                 }
                 finally { UnityEngine.Object.Destroy(texture); }
@@ -377,7 +396,6 @@ internal static class GrowableRegistry
             else if (!string.IsNullOrWhiteSpace(stage.model))
             {
                 string source = CustomItemApi.ResolveGlbModelSourcePath(definition.PackDirectory, stage.model!, false);
-                int index = definition.stages.IndexOf(stage);
                 if (CustomItemApi.TryLoadCachedGlbSprite(definition.PackDirectory, definition.PackId, definition.ItemId,
                     stage.model!, stage.ModelRotation, stage.zoom, stage.resolution, "growable-validation",
                     stage.CacheSuffix(index), out Sprite cached))
@@ -391,23 +409,6 @@ internal static class GrowableRegistry
         }
     }
 
-    private static void RefreshDefinitionArt(
-        GrowableDefinition definition,
-        int stageIndex,
-        Sprite sprite)
-    {
-        if (stageIndex == 0 && definition.Template != null)
-        {
-            SpriteRenderer? renderer =
-                definition.Template.GetComponent<SpriteRenderer>();
-            if (renderer != null)
-                renderer.sprite = sprite;
-        }
-        foreach (CustomGrowable growable in
-                 Resources.FindObjectsOfTypeAll<CustomGrowable>())
-            growable.RefreshArt(definition.QualifiedId);
-    }
-
     internal static Sprite ResolveBaseGameSprite(string nameOrPath)
     {
         if (nameOrPath.Contains('/'))
@@ -418,7 +419,7 @@ internal static class GrowableRegistry
         }
 
         baseGameSprites ??= BuildBaseGameSpriteCatalog();
-        if (baseGameSprites.TryGetValue(nameOrPath, out Sprite sprite))
+        if (baseGameSprites.TryGetValue(nameOrPath, out Sprite sprite) && sprite != null)
             return sprite;
         throw new InvalidDataException(
             $"Base-game sprite '{nameOrPath}' was not found. Use its exact " +
@@ -458,11 +459,11 @@ internal static class GrowableRegistry
 
     private static Sprite LoadCustomSprite(
         string path,
-        string spriteName)
+        string spriteName, List<string> newImages)
     {
         // Stage geometry is applied separately; one source texture can serve every
         // stage/pivot/offset using this image. Check before file I/O or decoding.
-        if (CustomSprites.TryGetValue(path, out Sprite cached)) return cached;
+        if (CustomSprites.TryGetValue(path, out Sprite cached) && cached != null) return cached;
         string extension = Path.GetExtension(path);
         if (!extension.Equals(".png", StringComparison.OrdinalIgnoreCase) &&
             !extension.Equals(".jpg", StringComparison.OrdinalIgnoreCase) &&
@@ -474,14 +475,16 @@ internal static class GrowableRegistry
         Texture2D texture = new(2, 2, TextureFormat.ARGB32, false);
         try
         {
-            if (!texture.LoadImage(File.ReadAllBytes(path), false))
+            if (!texture.LoadImage(File.ReadAllBytes(path), true))
                 throw new InvalidDataException("Unity could not decode growable image: " + path);
             texture.name = spriteName;
             texture.filterMode = FilterMode.Point;
             Sprite sprite = Sprite.Create(texture,
-                new Rect(0, 0, texture.width, texture.height), new Vector2(.5f, .5f), 32f);
+                new Rect(0, 0, texture.width, texture.height), new Vector2(.5f, .5f), 32f, 0, SpriteMeshType.FullRect);
+            if (sprite == null) throw new InvalidDataException("Unity could not create growable sprite: " + path);
             sprite.name = spriteName;
-            CustomSprites.Add(path, sprite);
+            CustomSprites[path] = sprite;
+            newImages.Add(path);
             return sprite;
         }
         catch
@@ -491,13 +494,22 @@ internal static class GrowableRegistry
         }
     }
 
-    private static void ValidateHarvestItems(GrowableDefinition definition)
+    private static void ValidateHarvestItems(GrowableDefinition definition, CustomItemInfo? owner = null)
     {
         foreach (GrowableHarvestDefinition output in definition.harvest!)
             if (!TryCreateItem(output.item!, out _))
+            {
+                if (owner != null)
+                {
+                    string key = NormalizeId(output.item!);
+                    if (!WaitingForHarvest.TryGetValue(key, out var pending))
+                        WaitingForHarvest.Add(key, pending = new List<CustomItemInfo>());
+                    if (!pending.Contains(owner)) pending.Add(owner);
+                }
                 throw new InvalidDataException(
                     $"Harvest item '{output.item}' does not name a registered " +
                     "custom item ID or base-game item.");
+            }
     }
 
     private static GameObject CreateTemplate(GrowableDefinition definition)

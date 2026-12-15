@@ -31,6 +31,9 @@ public sealed class CustomGrowable :
     private Quality seedQuality;
     private StageLight? stageLight;
     private QualityParticles? qualityParticles;
+    private SpriteRenderer? plantRenderer;
+    private YSorter? plantSorter;
+    private GrowableStageDefinition? waitingForArt;
 
     public string InteractionName => "Harvest";
 
@@ -39,7 +42,7 @@ public sealed class CustomGrowable :
     internal bool TryGetApiInfo(out GrowableInfo info)
     {
         info = null!;
-        if (!TryGetDefinition(out var definition) || gameObject == definition.Template) return false;
+        if (beingRemoved || !TryGetDefinition(out var definition) || gameObject == definition.Template) return false;
         info = ApiInfo(definition, stageIndex);
         return true;
     }
@@ -79,7 +82,6 @@ public sealed class CustomGrowable :
 
     private void Start()
     {
-        ApplyStage();
         if (TryGetDefinition(out GrowableDefinition definition) && definition.HasReachedMaturityStage(stageIndex))
             hasMatured = true;
         TrySubscribeToTurns();
@@ -87,18 +89,20 @@ public sealed class CustomGrowable :
 
     private void FixedUpdate()
     {
-        if (beingRemoved || SerializationManager.loadingSave ||
-            !TryGetDefinition(out GrowableDefinition definition))
+        if (beingRemoved || harvesting || SerializationManager.loadingSave ||
+            !TryGetDefinition(out GrowableDefinition definition) || definition.IsHarvestReady(stageIndex))
             return;
-        // Plant objects deserialize before WorldInfoManager restores the saved season.
-        // Credit elapsed time once, only after the destination world is ready.
-        if (!ApplyPendingOfflineGrowth(definition)) return;
         if (definition.Clock == GrowableClock.GameTurns)
         {
-            TrySubscribeToTurns();
+            // OnEnable/ApplyStage normally handles this. Only repair a replaced queue.
+            if (turnPublisher != ActionQueue.Instance) TrySubscribeToTurns();
             return;
         }
-        if (!definition.IsHarvestReady(stageIndex) && CanGrowNow(definition))
+        // Plant objects deserialize before WorldInfoManager restores the saved season.
+        // Credit elapsed time once, only after the destination world is ready.
+        if (pendingOfflineSeconds > 0 && (!ApplyPendingOfflineGrowth(definition) ||
+            beingRemoved || definition.IsHarvestReady(stageIndex))) return;
+        if (CanGrowNow(definition))
             Advance(definition, Time.fixedUnscaledDeltaTime);
     }
 
@@ -107,8 +111,15 @@ public sealed class CustomGrowable :
     private void OnDisable()
     {
         UnsubscribeFromTurns();
+        StopWaitingForArt();
         stageLight?.Clear();
         qualityParticles?.Clear();
+    }
+
+    private void StopWaitingForArt()
+    {
+        if (plantRenderer != null) waitingForArt?.WaitingRenderers?.Remove(plantRenderer);
+        waitingForArt = null;
     }
 
     private void UnsubscribeFromTurns()
@@ -120,21 +131,19 @@ public sealed class CustomGrowable :
 
     private void TrySubscribeToTurns()
     {
-        if (TryGetDefinition(out GrowableDefinition current) && current.IsHarvestReady(stageIndex))
+        if (beingRemoved || !isActiveAndEnabled || !TryGetDefinition(out GrowableDefinition current) ||
+            current.Clock != GrowableClock.GameTurns || current.IsHarvestReady(stageIndex) || gameObject == current.Template)
         { UnsubscribeFromTurns(); return; }
         if (turnPublisher == ActionQueue.Instance) return;
         UnsubscribeFromTurns();
-        if (!isActiveAndEnabled || ActionQueue.Instance == null ||
-            !TryGetDefinition(out GrowableDefinition definition) ||
-            definition.Clock != GrowableClock.GameTurns)
-            return;
+        if (ActionQueue.Instance == null) return;
         turnPublisher = ActionQueue.Instance;
         turnPublisher.OnPostProcessTurn += OnPostProcessTurn;
     }
 
     private void OnPostProcessTurn()
     {
-        if (beingRemoved || !isActiveAndEnabled || SerializationManager.loadingSave ||
+        if (beingRemoved || harvesting || !isActiveAndEnabled || SerializationManager.loadingSave ||
             !TryGetDefinition(out GrowableDefinition definition) ||
             definition.Clock != GrowableClock.GameTurns ||
             definition.IsHarvestReady(stageIndex) ||
@@ -187,16 +196,31 @@ public sealed class CustomGrowable :
             transform.position = position;
         }
         transform.localScale = Vector3.one * definition.scale * stage.scale;
-        SpriteRenderer? renderer = GetComponent<SpriteRenderer>();
+        StopWaitingForArt();
+        if (plantRenderer == null) plantRenderer = GetComponent<SpriteRenderer>();
+        SpriteRenderer? renderer = plantRenderer;
         if (renderer != null)
+        {
             renderer.sprite = stage.RuntimeSprite;
+            if (!beingRemoved && isActiveAndEnabled && stage.WaitingRenderers != null && gameObject != definition.Template)
+            {
+                stage.WaitingRenderers.Add(renderer);
+                waitingForArt = stage;
+            }
+        }
         if (!beingRemoved && isActiveAndEnabled && gameObject != definition.Template && stage.light?.enabled == true)
         {
             stageLight ??= new StageLight();
-            stageLight.Apply(transform, stage.light);
+            try { stageLight.Apply(transform, stage.light); }
+            catch (Exception error)
+            {
+                stageLight.Clear();
+                Plugin.Log.LogWarning("Cannot display growable light: " + error.Message);
+            }
         }
         else stageLight?.Clear();
-        YSorter? sorter = GetComponent<YSorter>();
+        if (plantSorter == null) plantSorter = GetComponent<YSorter>();
+        YSorter? sorter = plantSorter;
         if (renderer != null && sorter != null && gameObject.activeInHierarchy)
         {
             // OnEnable/restore can run before YSorter.Awake caches its renderer.
@@ -237,33 +261,33 @@ public sealed class CustomGrowable :
     {
         var storage = new VersionSafeStorage();
         storage.Deserialize(binaryReader);
-        growableId = storage.GetString("growableId", growableId);
-        SetSeedQuality((Quality)storage.GetInt("seedQuality", (int)Quality.Normal));
+        var fields = new SavedGrowableFields(storage);
+        growableId = fields.String("growableId", growableId);
+        SetSeedQuality((Quality)fields.Int("seedQuality", (int)Quality.Normal));
         cachedDefinition = null;
         pendingOfflineSeconds = 0;
         pendingOfflineTimestamp = null;
         beingRemoved = false; harvesting = false;
-        stageIndex = storage.GetInt("stageIndex", stageIndex);
-        string savedStageId = storage.GetString("stageId", "");
-        if (!string.IsNullOrEmpty(savedStageId) && TryGetDefinition(out GrowableDefinition stageDefinition))
-        {
-            int restoredStage = stageDefinition.stages!.FindIndex(stage => string.Equals(stage.cacheId, savedStageId, StringComparison.OrdinalIgnoreCase));
-            if (restoredStage >= 0) stageIndex = restoredStage;
-        }
-        stageProgress = storage.GetFloat("stageProgress", 0f);
+        stageIndex = fields.Int("stageIndex", 0);
+        string savedStageId = fields.String("stageId", "");
+        stageProgress = fields.Float("stageProgress", 0f);
         if (double.IsNaN(stageProgress) || double.IsInfinity(stageProgress) || stageProgress < 0)
             stageProgress = 0;
-        if (TryGetDefinition(out GrowableDefinition loadedDefinition))
-            stageIndex = Mathf.Clamp(stageIndex, 0, loadedDefinition.stages!.Count - 1);
-        bool inferredMaturity = TryGetDefinition(
-                out GrowableDefinition maturityDefinition) &&
-            maturityDefinition.HasReachedMaturityStage(stageIndex);
-        hasMatured = storage.GetBool("hasMatured", inferredMaturity);
-        string savedUtc = storage.GetString(
-            "utcNow",
-            DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture));
+        bool resolved = TryGetDefinition(out GrowableDefinition definition);
+        if (resolved)
+        {
+            var stages = definition.stages!;
+            if (!string.IsNullOrEmpty(savedStageId))
+                for (int i = 0; i < stages.Count; i++)
+                    if (string.Equals(stages[i].cacheId, savedStageId, StringComparison.OrdinalIgnoreCase))
+                    { stageIndex = i; break; }
+            stageIndex = Mathf.Clamp(stageIndex, 0, stages.Count - 1);
+            if (definition.IsHarvestReady(stageIndex)) stageProgress = 0;
+        }
+        hasMatured = fields.Bool("hasMatured", false) || resolved && definition.HasReachedMaturityStage(stageIndex);
+        string savedUtc = fields.String("utcNow", "");
 
-        if (TryGetDefinition(out GrowableDefinition definition) &&
+        if (resolved &&
             definition.Clock == GrowableClock.RealTimeHours &&
             !definition.IsHarvestReady(stageIndex) &&
             DateTime.TryParse(
@@ -300,7 +324,7 @@ public sealed class CustomGrowable :
 
     public void OnInteract(GameObject sender)
     {
-        if (this == null || !isActiveAndEnabled || beingRemoved || harvesting ||
+        if (this == null || !isActiveAndEnabled || beingRemoved || harvesting || SerializationManager.loadingSave ||
             !TryGetDefinition(out GrowableDefinition definition))
             return;
 
@@ -313,39 +337,46 @@ public sealed class CustomGrowable :
             return;
         }
 
-        Vector2Int position = transform.GetVector2IntPosition();
-        AudioPlayer.Instance.PlayLoopAtPosition(
-            "sound_loop_shoveling",
-            1f,
-            position);
-        Player.Instance.StartLongInteraction(
-            () => HarvestInto(Player.Instance.worldInventory.inventory),
-            definition.interactionTurns,
-            null,
-            () => AudioPlayer.Instance.StopLoop(position));
+        BeginPlantInteraction(destroy: false);
     }
 
-    private void BeginDestroyInteraction()
+    private void BeginDestroyInteraction() => BeginPlantInteraction(destroy: true);
+
+    private void BeginPlantInteraction(bool destroy)
     {
-        if (this == null || !isActiveAndEnabled || beingRemoved || harvesting)
-            return;
+        Player player = Player.Instance;
+        if (this == null || !isActiveAndEnabled || beingRemoved || harvesting || player == null ||
+            SerializationManager.loadingSave || !TryGetDefinition(out var definition) ||
+            definition.IsHarvestReady(stageIndex) == destroy) return;
         Vector2Int position = transform.GetVector2IntPosition();
-        AudioPlayer.Instance.PlayLoopAtPosition(
-            "sound_loop_shoveling",
-            1f,
-            position);
-        Player.Instance.StartLongInteraction(
-            RemovePlant,
-            TryGetDefinition(out GrowableDefinition definition)
-                ? definition.interactionTurns
-                : 5,
-            null,
-            () => AudioPlayer.Instance.StopLoop(position));
+        bool ended = false;
+        void Finish()
+        {
+            if (ended) return;
+            ended = true;
+            if (AudioPlayer.Instance != null) AudioPlayer.Instance.StopLoop(position);
+        }
+        void Complete()
+        {
+            if (ended) return;
+            Finish();
+            if (this == null || player == null || player != Player.Instance || SerializationManager.loadingSave ||
+                transform.GetVector2IntPosition() != position) return;
+            // A seedling may ripen while the destruction dialog/action is pending.
+            if (destroy)
+            {
+                if (!definition.IsHarvestReady(stageIndex)) RemovePlant();
+            }
+            else HarvestInto(player.worldInventory.inventory);
+        }
+        AudioPlayer.Instance.PlayLoopAtPosition("sound_loop_shoveling", 1f, position);
+        try { player.StartLongInteraction(Complete, definition.interactionTurns, null, Finish); }
+        catch { Finish(); throw; }
     }
 
     private void HarvestInto(Inventory inventory)
     {
-        if (this == null || !isActiveAndEnabled || beingRemoved || harvesting || inventory == null ||
+        if (this == null || !isActiveAndEnabled || beingRemoved || harvesting || inventory == null || SerializationManager.loadingSave ||
             !TryGetDefinition(out GrowableDefinition definition) ||
             !definition.IsHarvestReady(stageIndex))
             return;
@@ -368,7 +399,7 @@ public sealed class CustomGrowable :
                         if (!GrowableRegistry.TryCreateItem(output.item!, out Item item))
                             throw new InvalidOperationException("Cannot create harvest item '" + output.item + "'.");
                         GrowableQuality.ApplyHarvest(item, seedQuality, definition);
-                        if (harvestInfo != null) results.AddRange(GrowableApi.PrepareOutput(harvestInfo, inventory, item));
+                        if (harvestInfo != null && GrowableApi.HasModifiers) GrowableApi.PrepareOutput(harvestInfo, inventory, item, results);
                         else results.Add(item);
                     }
                 }
@@ -390,7 +421,7 @@ public sealed class CustomGrowable :
             else PrepareForRemoval();
 
             var overflow = new List<Item>();
-            var delivered = new List<Item>();
+            var delivered = harvestInfo != null && GrowableApi.HasHarvestedListeners ? new List<Item>(results.Count) : null;
             foreach (Item item in results)
             {
                 bool added;
@@ -404,17 +435,17 @@ public sealed class CustomGrowable :
                 if (!added) overflow.Add(item);
                 else
                 {
-                    delivered.Add(item);
+                    delivered?.Add(item);
                     if (inventory.owner != null)
-                    try { AnimationHelper.Instance.SpawnItemFloatingText(item, inventory.owner.transform); }
-                    catch (Exception error) { Plugin.Log.LogWarning("Harvest text failed: " + error.Message); }
+                    {
+                        try { AnimationHelper.Instance.SpawnItemFloatingText(item, inventory.owner.transform); }
+                        catch (Exception error) { Plugin.Log.LogWarning("Harvest text failed: " + error.Message); }
+                    }
                 }
             }
-            bool dropped = false;
             try
             {
-                if (overflow.Count > 0) LootDropper.DropLoot(overflow, position);
-                dropped = true;
+                if (overflow.Count > 0) HarvestOverflow.Deliver(overflow, position);
             }
             finally
             {
@@ -429,9 +460,9 @@ public sealed class CustomGrowable :
                 {
                     if (harvestInfo != null)
                     {
-                        if (!beingRemoved && TryGetApiInfo(out var after))
+                        if (!beingRemoved && GrowableApi.HasGrowthListeners && TryGetApiInfo(out var after))
                             GrowableApi.NotifyGrowth(harvestInfo, after, GrowableGrowthReason.Regrowth);
-                        GrowableApi.NotifyHarvested(harvestInfo, inventory, delivered, dropped ? overflow : new List<Item>());
+                        if (delivered != null) GrowableApi.NotifyHarvested(harvestInfo, inventory, delivered, overflow);
                     }
                 }
             }
@@ -442,6 +473,7 @@ public sealed class CustomGrowable :
     internal void PrepareForRemoval()
     {
         beingRemoved = true;
+        StopWaitingForArt();
         UnsubscribeFromTurns();
         stageLight?.Clear();
         qualityParticles?.Clear();

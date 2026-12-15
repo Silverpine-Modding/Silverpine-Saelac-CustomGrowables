@@ -40,8 +40,9 @@ public sealed class ItemComponent_CustomGrowableSeed : ItemComponent, IQualityIt
     {
         var storage = new VersionSafeStorage();
         storage.Deserialize(binaryReader);
-        growableId = storage.GetString("growableId", growableId);
-        Quality = (Quality)storage.GetInt("quality", (int)Quality.Normal);
+        var fields = new SavedGrowableFields(storage);
+        growableId = fields.String("growableId", growableId);
+        Quality = (Quality)fields.Int("quality", (int)Quality.Normal);
     }
 
     public override string GetDescriptionSuffix()
@@ -68,7 +69,7 @@ public sealed class ItemComponent_CustomGrowableSeed : ItemComponent, IQualityIt
         Player player = Player.Instance;
         Item seed = item;
         Inventory? source = seed?.inventory;
-        if (planting || player == null || WorldInfoManager.Instance == null ||
+        if (planting || player == null || SerializationManager.loadingSave || WorldInfoManager.Instance == null ||
             seed == null || source == null || !source.ContainsItem(seed)) return;
         if (!GrowableRegistry.TryGet(
                 growableId,
@@ -111,17 +112,36 @@ public sealed class ItemComponent_CustomGrowableSeed : ItemComponent, IQualityIt
                 completing = true;
                 try
                 {
-                    if (player == null || player != Player.Instance || !source.ContainsItem(seed) || seed.inventory != source ||
+                    if (player == null || player != Player.Instance || SerializationManager.loadingSave ||
+                        !source.ContainsItem(seed) || seed.inventory != source ||
                         player.transform.GetVector2IntPosition() != position || WorldInfoManager.Instance == null) return;
                     if ((definition.playerPropertyOnly && !WorldInfoManager.Instance.IsOnPlayerOwnedPlot(position)) ||
                         (!definition.allowRoofed && TileTags.HasTileTag(position, TileTag.Roofed))) return;
                     GameObject planted = GrowableRegistry.Plant(definition, position, GrowableQuality.FromItem(seed));
-                    try { seed.RemoveItemFromInventory(); }
+                    bool consumed = false, committed = false;
+                    try
+                    {
+                        try { seed.RemoveItemFromInventory(); }
+                        catch (Exception error)
+                        {
+                            // A callback can throw after the inventory committed.
+                            Plugin.Log.LogWarning("Seed removal callback failed: " + error.Message);
+                        }
+                        consumed = !source.ContainsItem(seed) && (seed.inventory == null ||
+                            seed.inventory == source || !seed.inventory.ContainsItem(seed));
+                        if (!consumed) return;
+                        GrowableRegistry.CommitPlant(planted, definition, position);
+                        committed = true;
+                        GrowableApi.NotifyPlanted(planted, player.gameObject, seed);
+                    }
                     finally
                     {
-                        // Inventory callbacks can throw after removing the seed.
-                        // Report the actual completed planting, not the exception.
-                        if (!source.ContainsItem(seed)) GrowableApi.NotifyPlanted(planted, player.gameObject, seed);
+                        if (!committed)
+                        {
+                            planted.GetComponent<CustomGrowable>().PrepareForRemoval();
+                            UnityEngine.Object.Destroy(planted);
+                            if (consumed) ReturnSeed(source, seed, position);
+                        }
                     }
                 }
                 catch (Exception error) { Plugin.Log.LogError("Planting failed: " + error); }
@@ -135,5 +155,14 @@ public sealed class ItemComponent_CustomGrowableSeed : ItemComponent, IQualityIt
             Finish();
             throw;
         }
+    }
+
+    private static void ReturnSeed(Inventory source, Item seed, Vector2Int position)
+    {
+        if (source.ContainsItem(seed)) return;
+        try { if (source.TryAddItem(seed)) return; }
+        catch (Exception error) { Plugin.Log.LogWarning("Seed refund callback failed: " + error.Message); }
+        if (!source.ContainsItem(seed))
+            HarvestOverflow.Deliver(new System.Collections.Generic.List<Item> { seed }, position);
     }
 }

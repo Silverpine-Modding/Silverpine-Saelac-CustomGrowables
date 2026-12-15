@@ -188,9 +188,11 @@ internal static class LightingQualityChecks
         var oldStorage = new VersionSafeStorage(); oldStorage.AddToStorage("growableId", definition.QualifiedId);
         using var oldSave = new MemoryStream(); oldStorage.Serialize(new BinaryWriter(oldSave, System.Text.Encoding.UTF8, true));
         oldSave.Position = 0; var oldSeed = new ItemComponent_CustomGrowableSeed("", Quality.Legendary);
+        VersionSafeStorage.MissingReads = 0;
         oldSeed.Deserialize(new BinaryReader(oldSave, System.Text.Encoding.UTF8, true));
         oldSave.Position = 0; var oldPlant = new CustomGrowable(); oldPlant.SetSeedQuality(Quality.Legendary);
         oldPlant.Deserialize(new BinaryReader(oldSave));
+        check(VersionSafeStorage.MissingReads == 0, "legacy seeds and plants avoid native missing-key errors for fields added later");
         check(oldSeed.Quality == Quality.Normal && Read<Quality>(oldPlant, "seedQuality") == Quality.Normal,
             "pre-quality seeds and plants load as Normal, without stale reused quality");
         oldSeed.Quality = (Quality)999; oldPlant.SetSeedQuality((Quality)(-1));

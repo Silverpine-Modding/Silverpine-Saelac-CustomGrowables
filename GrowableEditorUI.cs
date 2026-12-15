@@ -32,6 +32,10 @@ internal sealed partial class GrowableEditorUI : ModToolBehaviour
     private static GrowableEditorUI? instance;
 
     private readonly List<CustomItemInfo> items = new();
+    private readonly Dictionary<string, string> harvestLabels = new(StringComparer.OrdinalIgnoreCase);
+    private readonly List<(CustomItemInfo Item, string Title, string Tooltip)> sidebarRows = new();
+    private bool sidebarStale = true;
+    private int sidebarPage;
     private readonly Dictionary<string, string> seedConflicts = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> growableIds =
         new(StringComparer.OrdinalIgnoreCase);
@@ -185,26 +189,31 @@ internal sealed partial class GrowableEditorUI : ModToolBehaviour
         GUILayout.Space(8);
         GUILayout.Label("Search items", editorFieldLabel!);
         GUILayout.BeginHorizontal();
-        search = GUILayout.TextField(search ?? "", GUILayout.MinHeight(44));
+        string query = GUILayout.TextField(search, GUILayout.MinHeight(44));
         if (DrawActionButton("×", 32))
-            search = "";
+            query = "";
         GUILayout.EndHorizontal();
-
-        itemScroll = GUILayout.BeginScrollView(itemScroll);
-        foreach (CustomItemInfo item in items)
+        if (query != search)
         {
-            if (!MatchesSearch(item) || (!string.IsNullOrEmpty(packFilter) && item.PackId != packFilter))
-                continue;
-            bool selected = ReferenceEquals(selectedItem, item) ||
-                selectedItem?.QualifiedId.Equals(
-                    item.QualifiedId,
-                    StringComparison.OrdinalIgnoreCase) == true;
-            string marker = growableIds.Contains(item.QualifiedId) ? "● " : "○ ";
-            string inheritedSeed = seedConflicts.TryGetValue(item.QualifiedId, out string conflict)
-                ? "! " : "";
-            string title = marker + inheritedSeed + item.DisplayName;
-            string tooltip = item.DisplayName + "\n" + item.QualifiedId +
-                (conflict == null ? "" : "\n" + SeedCompatibility.Explain(conflict));
+            search = query; ResetSidebar(); GUIUtility.ExitGUI();
+        }
+        if (sidebarStale) RebuildSidebar();
+        int pages = Math.Max(1, (sidebarRows.Count + PickerPageSize - 1) / PickerPageSize);
+        sidebarPage = Mathf.Clamp(sidebarPage, 0, pages - 1);
+        if (pages > 1)
+        {
+            GUILayout.BeginHorizontal();
+            if (DrawActionButton("◀", 50)) ChangeSidebarPage((sidebarPage + pages - 1) % pages);
+            GUILayout.Label($"Page {sidebarPage + 1} / {pages}", editorMuted!);
+            if (DrawActionButton("▶", 50)) ChangeSidebarPage((sidebarPage + 1) % pages);
+            GUILayout.EndHorizontal();
+        }
+        itemScroll = GUILayout.BeginScrollView(itemScroll);
+        int end = Math.Min(sidebarRows.Count, (sidebarPage + 1) * PickerPageSize);
+        for (int i = sidebarPage * PickerPageSize; i < end; i++)
+        {
+            var (item, title, tooltip) = sidebarRows[i];
+            bool selected = ReferenceEquals(selectedItem, item);
             Color old = GUI.backgroundColor;
             if (selected)
                 GUI.backgroundColor = new Color(0.48f, 0.75f, 0.46f);
@@ -216,9 +225,40 @@ internal sealed partial class GrowableEditorUI : ModToolBehaviour
         }
         if (items.Count == 0)
             GUILayout.Label("No registered Custom Item Loader items were found.");
+        else if (sidebarRows.Count == 0) GUILayout.Label("No matching items.");
         GUILayout.EndScrollView();
         GUILayout.Label("● Growable   ○ Item   ! Conflict", editorMuted!);
         GUILayout.EndVertical();
+    }
+
+    private void ResetSidebar()
+    {
+        sidebarStale = true;
+        sidebarPage = 0;
+        itemScroll = Vector2.zero;
+    }
+
+    private void ChangeSidebarPage(int page)
+    {
+        sidebarPage = page;
+        itemScroll = Vector2.zero;
+        GUIUtility.ExitGUI();
+    }
+
+    private void RebuildSidebar()
+    {
+        sidebarRows.Clear();
+        foreach (var item in items)
+        {
+            if (!MatchesSearch(item) || (packFilter.Length != 0 &&
+                !item.PackId.Equals(packFilter, StringComparison.OrdinalIgnoreCase))) continue;
+            string marker = growableIds.Contains(item.QualifiedId) ? "● " : "○ ";
+            string warning = seedConflicts.TryGetValue(item.QualifiedId, out string conflict) ? "! " : "";
+            sidebarRows.Add((item, marker + warning + item.DisplayName,
+                item.DisplayName + "\n" + item.QualifiedId +
+                (conflict == null ? "" : "\n" + SeedCompatibility.Explain(conflict))));
+        }
+        sidebarStale = false;
     }
 
     private void DrawDetailsPanel()
@@ -274,7 +314,7 @@ internal sealed partial class GrowableEditorUI : ModToolBehaviour
                 " You can still remove Growable Behavior below.",
                 GUI.skin.box);
         int nextTab = GUILayout.Toolbar(editorTab, new[] { "Lifecycle", "Stages & Art", "Harvest", "Planting" }, editorAction!, GUILayout.MinHeight(44));
-        if (nextTab != editorTab) { CancelOffsetDrag(); editorTab = nextTab; }
+        if (nextTab != editorTab) { CancelOffsetDrag(); editorTab = nextTab; detailsScroll = Vector2.zero; GUIUtility.ExitGUI(); }
         GUILayout.Space(12);
         switch (editorTab)
         {
@@ -354,7 +394,7 @@ internal sealed partial class GrowableEditorUI : ModToolBehaviour
                 definition.matureStage < 0
                     ? definition.regrowStage
                     : definition.matureStage,
-                Math.Max(0, (definition.stages?.Count ?? 1) - 1),
+                Math.Max(0, (definition.stages?.Count ?? 2) - 2),
                 value =>
                 {
                     definition.matureStage = value;
@@ -733,7 +773,18 @@ internal sealed partial class GrowableEditorUI : ModToolBehaviour
             "Use a CIL qualified ID (pack:item) or type a base-game item name.");
         GUILayout.Label("Products that support quality inherit the planted seed's quality.", editorMuted!);
         DrawToggle("Chance for higher quality", definition.qualityBonusEnabled,
-            value => { Set(ref definition.qualityBonusEnabled, value); GUIUtility.ExitGUI(); });
+            value =>
+            {
+                if (!value)
+                {
+                    for (int tier = 0; tier < GrowableQuality.UpgradeTiers; tier++)
+                    {
+                        string key = "harvest.qualityBonus." + tier;
+                        invalidNumbers.Remove(key); numberText.Remove(key);
+                    }
+                }
+                Set(ref definition.qualityBonusEnabled, value); GUIUtility.ExitGUI();
+            });
         if (definition.qualityBonusEnabled)
         {
             for (int tier = 0; tier < GrowableQuality.UpgradeTiers; tier++)
@@ -850,15 +901,8 @@ internal sealed partial class GrowableEditorUI : ModToolBehaviour
             visibleName = selectedItem!.DisplayName,
             stages = new List<GrowableStageDefinition>
             {
-                new()
-                {
-                    sprite = "sprite_nature_seeds",
-                    duration = 24f
-                },
-                new()
-                {
-                    sprite = "sprite_nature_turnip_mature"
-                }
+                NewDefaultStage("sprite_nature_seeds", 24f),
+                NewDefaultStage("sprite_nature_turnip_mature", 0f)
             },
             harvest = new List<GrowableHarvestDefinition>
             {
@@ -1038,20 +1082,8 @@ internal sealed partial class GrowableEditorUI : ModToolBehaviour
 
     private string GetHarvestItemLabel(GrowableHarvestDefinition output)
     {
-        CustomItemInfo? item = items.FirstOrDefault(value =>
-            value.QualifiedId.Equals(
-                output.item,
-                StringComparison.OrdinalIgnoreCase));
-        if (item != null)
-            return "CIL • " + item.DisplayName;
-        Item? baseItem = ItemLibrary.Items.FirstOrDefault(value =>
-            value != null && string.Equals(
-                value.name,
-                output.item,
-                StringComparison.OrdinalIgnoreCase));
-        return baseItem == null
-            ? "Pick a base-game or CIL item"
-            : "Base game • " + baseItem.name;
+        return output.item != null && harvestLabels.TryGetValue(output.item.Trim(), out string label)
+            ? label : "Pick a base-game or CIL item";
     }
 
     private void OpenHarvestItemPicker(GrowableHarvestDefinition output)
@@ -1187,16 +1219,20 @@ internal sealed partial class GrowableEditorUI : ModToolBehaviour
             .ThenBy(value => value.DisplayName, StringComparer.OrdinalIgnoreCase));
         growableIds.Clear();
         seedConflicts.Clear();
+        harvestLabels.Clear();
+        ResetSidebar();
+        if (!items.Any(item => item.PackId.Equals(packFilter, StringComparison.OrdinalIgnoreCase))) packFilter = "";
+        var packs = new GrowablePackIndex();
         foreach (CustomItemInfo item in items)
         {
+            string label = "CIL • " + item.DisplayName;
+            harvestLabels[item.QualifiedId] = label;
+            harvestLabels["custom:" + item.QualifiedId] = label;
             string? conflict = SeedCompatibility.FindConflict(item.Template);
             if (conflict != null) seedConflicts[item.QualifiedId] = conflict;
             try
             {
-                if (!string.IsNullOrWhiteSpace(
-                        CustomItemApi.GetItemExtensionJson(
-                            item.QualifiedId,
-                            ExtensionName)))
+                if (packs.Find(item.SourceJsonPath, item.PackId, item.ItemId) != null)
                     growableIds.Add(item.QualifiedId);
             }
             catch (Exception exception)
@@ -1207,11 +1243,15 @@ internal sealed partial class GrowableEditorUI : ModToolBehaviour
             }
         }
 
+        var customTemplates = new HashSet<Item>(items.Select(item => item.Template));
+        foreach (var template in ItemLibrary.Items)
+            if (template != null && !customTemplates.Contains(template) && !string.IsNullOrWhiteSpace(template.name))
+                harvestLabels.TryAdd(template.name, "Base game • " + template.name);
         CustomItemInfo? restored = items.FirstOrDefault(value =>
             value.QualifiedId.Equals(previous, StringComparison.OrdinalIgnoreCase));
         selectedItem = restored ?? items.FirstOrDefault();
         LoadSelected();
-        status = items.Count == 0
+        if (loadError.Length == 0) status = items.Count == 0
             ? "No enabled Custom Item Loader items are registered."
             : $"Loaded {items.Count} Custom Item Loader item" +
                 (items.Count == 1 ? "." : "s.");
@@ -1260,7 +1300,8 @@ internal sealed partial class GrowableEditorUI : ModToolBehaviour
                     foreach (GrowableStageDefinition stage in definition.stages)
                         if (!string.IsNullOrWhiteSpace(stage.sprite))
                             ApplyBaseGameSpriteSettings(stage);
-                    EnsureStageCacheIdentities();
+                    for (int i = 0; i < definition.stages.Count; i++)
+                        StageCacheMigration.Prepare(definition.stages[i], i);
                 }
             }
             // Loading (also used by Discard) establishes a clean editing session.
@@ -1297,8 +1338,8 @@ internal sealed partial class GrowableEditorUI : ModToolBehaviour
                 string? conflict = SeedCompatibility.FindConflict(selectedItem.Template);
                 if (conflict != null)
                     throw new InvalidDataException(SeedCompatibility.Explain(conflict));
-                NormalizeModelSources();
                 EnsureStageCacheIdentities();
+                NormalizeModelSources();
                 string candidate = JsonConvert.SerializeObject(
                     definition,
                     Formatting.None,
@@ -1327,6 +1368,8 @@ internal sealed partial class GrowableEditorUI : ModToolBehaviour
                 growableIds.Remove(selectedItem.QualifiedId);
             else
                 growableIds.Add(selectedItem.QualifiedId);
+            sidebarStale = true;
+            ClearNumberInputs();
             dirty = false;
             status =
                 "Saved through Custom Item Loader. Restart Silverpine to " +
@@ -1377,7 +1420,8 @@ internal sealed partial class GrowableEditorUI : ModToolBehaviour
                 suffix);
             if (!open || selectedItem == null ||
                 generation != previewGeneration || !ReferenceEquals(definition, selectedDefinition) ||
-                definition?.stages?.Contains(stage) != true || stage.CacheSuffix(stageIndex) != suffix ||
+                definition?.stages == null || selectedStage >= definition.stages.Count ||
+                !ReferenceEquals(definition.stages[selectedStage], stage) || stage.CacheSuffix(stageIndex) != suffix ||
                 !selectedItem.QualifiedId.Equals(
                     selectedId,
                     StringComparison.OrdinalIgnoreCase))
@@ -1429,7 +1473,7 @@ internal sealed partial class GrowableEditorUI : ModToolBehaviour
                     stage.zoom,
                     stage.resolution,
                     "custom_growable_editor_cached_preview",
-                    stage.CacheSuffix(stageIndex),
+                    StageCacheMigration.ReadSuffix(stage, stageIndex),
                     out Sprite cached))
             {
                 status =
@@ -1688,18 +1732,21 @@ internal sealed partial class GrowableEditorUI : ModToolBehaviour
     {
         GUILayout.BeginHorizontal();
         DrawFieldLabel(label);
-        string previous = NumberText(
-            key,
-            value.ToString(CultureInfo.InvariantCulture));
+        if (!numberText.TryGetValue(key, out string previous))
+            numberText[key] = previous = value.ToString(CultureInfo.InvariantCulture);
         string next = GUILayout.TextField(previous);
-        numberText[key] = next;
-        if (next != previous) MarkDirty();
-        if (EditorValidation.TryInt(next, out int parsed))
+        if (next != previous)
         {
-            invalidNumbers.Remove(key);
-            if (parsed != value) assign(parsed);
+            numberText[key] = next;
+            MarkDirty();
+            if (EditorValidation.TryInt(next, out int parsed))
+            {
+                invalidNumbers.Remove(key);
+                if (parsed != value) assign(parsed);
+            }
+            else invalidNumbers.Add(key);
         }
-        else { invalidNumbers.Add(key); GUILayout.Label("Invalid number"); }
+        if (invalidNumbers.Contains(key)) GUILayout.Label("Invalid number");
         GUILayout.EndHorizontal();
     }
 
@@ -1720,18 +1767,26 @@ internal sealed partial class GrowableEditorUI : ModToolBehaviour
         float value,
         Action<float> assign)
     {
-        string previous = NumberText(key, value.ToString("R", CultureInfo.InvariantCulture));
+        if (!numberText.TryGetValue(key, out string previous))
+        {
+            numberText[key] = previous = value.ToString("R", CultureInfo.InvariantCulture);
+            if (!StageArtIdentity.Finite(value)) invalidNumbers.Add(key);
+        }
         string next = GUILayout.TextField(previous,
             GUILayout.MinWidth(60));
-        numberText[key] = next;
-        if (next != previous) MarkDirty();
-        if (EditorValidation.TryFloat(next, out float parsed) &&
-            (!key.StartsWith("offset.", StringComparison.Ordinal) || Math.Abs(parsed) <= 100))
+        if (next != previous)
         {
-            invalidNumbers.Remove(key);
-            if (parsed != value) assign(parsed);
+            numberText[key] = next;
+            MarkDirty();
+            if (EditorValidation.TryFloat(next, out float parsed) &&
+                (!key.StartsWith("offset.", StringComparison.Ordinal) || Math.Abs(parsed) <= 100))
+            {
+                invalidNumbers.Remove(key);
+                if (parsed != value) assign(parsed);
+            }
+            else invalidNumbers.Add(key);
         }
-        else { invalidNumbers.Add(key); GUILayout.Label("Invalid number"); }
+        if (invalidNumbers.Contains(key)) GUILayout.Label("Invalid number");
     }
 
     private void DrawChoice(
@@ -1942,16 +1997,6 @@ internal sealed partial class GrowableEditorUI : ModToolBehaviour
         pickerScroll = Vector2.zero;
     }
 
-    private string NumberText(string key, string fallback)
-    {
-        if (!numberText.TryGetValue(key, out string value))
-        {
-            value = fallback;
-            numberText.Add(key, value);
-        }
-        return value;
-    }
-
     private void ClearNumberInputs() { numberText.Clear(); invalidNumbers.Clear(); }
 
     private void Set(ref string? field, string value)
@@ -1972,7 +2017,7 @@ internal sealed partial class GrowableEditorUI : ModToolBehaviour
 
     private void Set(ref float field, float value)
     {
-        if (Mathf.Approximately(field, value))
+        if (field == value)
             return;
         field = value;
         MarkDirty();
@@ -1999,6 +2044,7 @@ internal sealed partial class GrowableEditorUI : ModToolBehaviour
         dirty = false;
         ClearNumberInputs();
         items.Clear();
+        sidebarRows.Clear(); harvestLabels.Clear(); seedConflicts.Clear();
         growableIds.Clear();
         selectedItem = null;
         definition = null;
@@ -2069,7 +2115,7 @@ internal sealed partial class GrowableEditorUI : ModToolBehaviour
     private void ClearGlbPreview()
     {
         if (previewVisual != null) Destroy(previewVisual);
-        previewVisual = null; previewGeometryKey = null; previewSourceKey = null;
+        previewVisual = null; previewGeometryKey = null; previewSourceKey = null; previewGeometryError = null;
         if (glbPreview != null)
         {
             if (previewOwnsTexture) DestroySpriteAndTexture(glbPreview);

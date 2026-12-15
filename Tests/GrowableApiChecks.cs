@@ -81,6 +81,31 @@ internal static class GrowableApiChecks
             Invoke(custom, "HarvestInto", inventory);
             check(harvested.Last().InventoryItems.Count == 0 && harvested.Last().DroppedItems.Count == 4 && LootDropper.Dropped.Count == 4,
                 "custom overflow is reported separately and only after the ground drop succeeds");
+            const string pile = "Prefabs/prefab_container_drop";
+            Resources.Assets[pile] = new GameObject("prefab_container_drop");
+            LootDropper.Limit = 1;
+            try
+            {
+                foreach (bool interrupted in new[] { false, true })
+                {
+                    LootDropper.ThrowAfterPartial = interrupted;
+                    LootDropper.Dropped.Clear();
+                    Invoke(Plant(ripe: true), "HarvestInto", new Inventory { Full = true });
+                    var drops = harvested.Last().DroppedItems;
+                    check(drops.Count == 4 && drops.Distinct().Count() == 4 && drops.All(i => i.inventory.ContainsItem(i)) &&
+                        drops.Count(i => i.inventory == LootDropper.Dropped[0].inventory) == 1 &&
+                        drops.Select(i => i.inventory).Distinct().Count() == 2,
+                        "partial ground delivery recovers only missing items even after insertion callback failure: " + interrupted);
+                }
+                Resources.Assets.Remove(pile);
+                Invoke(Plant(ripe: true), "HarvestInto", new Inventory { Full = true });
+                check(harvested.Last().ItemCount == 1, "failed overflow recovery reports only confirmed items");
+                LootDropper.Limit = 0;
+                int previousEvents = harvested.Count;
+                Invoke(Plant(ripe: true), "HarvestInto", new Inventory { Full = true });
+                check(harvested.Count == previousEvents, "total ground drop failure never grants XP");
+            }
+            finally { LootDropper.Limit = int.MaxValue; LootDropper.ThrowAfterPartial = false; Resources.Assets.Remove(pile); }
             custom = Plant(ripe: true); inventory = new Inventory { ThrowAfterAdd = true };
             Invoke(custom, "HarvestInto", inventory);
             check(harvested.Last().InventoryItems.Count == 4 && harvested.Last().DroppedItems.Count == 0,
@@ -105,6 +130,20 @@ internal static class GrowableApiChecks
             check(planted.Count == 1 && ReferenceEquals(planted[0].Actor, Player.Instance.gameObject) &&
                 ReferenceEquals(planted[0].Seed, seed) && !seeds.ContainsItem(seed),
                 "completed custom planting publishes once after seed consumption despite a failed subscriber");
+            seeds.TryAddItem(seed); seed.RejectRemoval = true;
+            int commits = GrowableRegistry.Committed;
+            use.OnUse(); Player.Instance.Success!();
+            check(planted.Count == 1 && seeds.ContainsItem(seed) && GrowableRegistry.Committed == commits && GrowableRegistry.LastPlant!.Destroyed &&
+                !GrowableApi.TryGetPlant(GrowableRegistry.LastPlant, out _), "failed seed debit rolls back the new plant without XP");
+            seed.RejectRemoval = false; GrowableRegistry.FailCommit = true;
+            try { use.OnUse(); Player.Instance.Success!(); }
+            finally { GrowableRegistry.FailCommit = false; }
+            check(seeds.ContainsItem(seed) && GrowableRegistry.LastPlant!.Destroyed && planted.Count == 1,
+                "failed activation after seed consumption refunds the seed and publishes no planting XP");
+            seed.ThrowAfterRemoval = true;
+            use.OnUse(); Player.Instance.Success!();
+            check(planted.Count == 2 && !seeds.ContainsItem(seed) && !GrowableRegistry.LastPlant!.Destroyed,
+                "a post-debit callback failure preserves the committed planting once");
 
             var crop = new GameObject("prefab_crop_turnip(Clone)").AddComponent<Crop>(); crop.SetMature(true);
             check(GrowableApi.TryGetPlant(crop.gameObject, out info) && info.Id == "native:prefab_crop_turnip" &&
@@ -131,10 +170,26 @@ internal static class GrowableApiChecks
             var fullCrop = new GameObject("prefab_crop_turnip").AddComponent<Crop>();
             NativeGrowableHooks.Deliver(new Inventory { Full = true }, Product(), fullCrop);
             check(harvested.Count == beforeEvents, "failed native inventory deliveries do not award XP or invent ground loot");
+            int texts = AnimationHelper.Instance.FloatingTexts;
+            NativeGrowableHooks.ShowHarvestText(AnimationHelper.Instance, Product(), inventory.owner.transform, fullCrop);
+            check(texts == AnimationHelper.Instance.FloatingTexts && !NativeGrowableHooks.CanHarvest(fullCrop),
+                "rejected native delivery cannot show a false pickup or repeat a consumed action");
+            NativeGrowableHooks.ShowHarvestText(AnimationHelper.Instance, Product(), inventory.owner.transform, ore);
+            check(texts + 1 == AnimationHelper.Instance.FloatingTexts, "unrelated ore feedback passes through unchanged");
             var callbackCrop = new GameObject("prefab_crop_turnip").AddComponent<Crop>();
             NativeGrowableHooks.Deliver(new Inventory { ThrowAfterAdd = true }, Product(), callbackCrop);
+            AnimationHelper.Instance.ThrowEffects = true;
+            try { NativeGrowableHooks.ShowHarvestText(AnimationHelper.Instance, Product(), inventory.owner.transform, callbackCrop); }
+            finally { AnimationHelper.Instance.ThrowEffects = false; }
+            check(!NativeGrowableHooks.CanHarvest(callbackCrop),
+                "a failed pickup effect allows native cleanup to continue without reopening a committed harvest");
             check(harvested.Count == beforeEvents + 1 && harvested.Last().ItemCount == 2,
                 "native inventory callbacks throwing after insertion still report the items actually received");
+            var badClone = Product(Quality.Superior); badClone.ThrowOnClone = true;
+            var fallback = new Inventory();
+            NativeGrowableHooks.Deliver(fallback, badClone, new GameObject("prefab_crop_turnip").AddComponent<Crop>());
+            check(fallback.Items.Count == 1 && GrowableQuality.FromItem(fallback.Items[0]) == Quality.Superior,
+                "native clone failure falls back to one original item without partially applied skill quality");
 
             var reentrantCrop = new GameObject("prefab_crop_turnip").AddComponent<Crop>();
             var reentrantInventory = new Inventory(); bool nativeReentryBlocked = false;
@@ -245,6 +300,7 @@ internal static class GrowableApiChecks
             GrowableRegistry.ItemFactory = oldFactory; GrowableRegistry.FailItem = null; SerializationManager.loadingSave = false;
         }
         check(!GrowableApi.HasGrowthListeners && !GrowableApi.HasHarvestListeners, "API subscriptions can be removed without leaked observers");
+        check(NativeGrowableHooks.BeginPlanting(new SeedClosure()) == null, "unobserved native planting allocates no scope or reflection scan");
         var unobserved = new GameObject("prefab_crop_turnip").AddComponent<Crop>(); var destination = new Inventory();
         NativeGrowableHooks.Deliver(destination, Product(), unobserved);
         check(destination.Items.Count == 1 && destination.Items[0].GetItemComponents<IQualityItemComponent>().Single().Quality == Quality.Quality,
@@ -270,6 +326,15 @@ internal static class GrowableApiChecks
             check(patched.Count == 2 && patched[0].opcode == OpCodes.Ldarg_0 && patched[0].labels.Contains(label) &&
                     patched[1].labels.Count == 0 && patched[1].opcode == OpCodes.Call,
                 "native harvest rewrite supplies the source instance and preserves branch-target stack correctness: " + target.DeclaringType!.Name);
+            var text = new CodeInstruction(OpCodes.Callvirt, NativeGrowablePatchCode.Method(typeof(AnimationHelper), "SpawnItemFloatingText"));
+            var withText = new[] { new CodeInstruction(OpCodes.Callvirt, NativeGrowablePatchCode.Method(typeof(Inventory), "TryAddItem")), text };
+            patched = ((IEnumerable<CodeInstruction>)NativeGrowablePatchCode.Method(typeof(NativeGrowableHarvestPatch), "Transpiler")
+                .Invoke(null, new object[] { withText })!).ToList();
+            check(patched.Count == 4 && patched[0].opcode == OpCodes.Ldarg_0 &&
+                    patched[1].operand is MethodInfo delivery && delivery.Name == "Deliver" &&
+                    patched[2].opcode == OpCodes.Ldarg_0 && patched[3].opcode == OpCodes.Call &&
+                    patched[3].operand is MethodInfo feedback && feedback.Name == "ShowHarvestText",
+                "native delivery and optional pickup feedback use the same source instance: " + target.DeclaringType!.Name);
         }
         var instantiate = typeof(UnityEngine.Object).GetMethods().Single(m => m.Name == "Instantiate" && m.IsGenericMethod).MakeGenericMethod(typeof(GameObject));
         var seedCode = ((IEnumerable<CodeInstruction>)NativeGrowablePatchCode.Method(typeof(NativeSeedPlantPatch), "Transpiler")

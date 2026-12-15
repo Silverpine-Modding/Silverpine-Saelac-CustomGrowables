@@ -22,14 +22,26 @@ public sealed class Plugin : BaseUnityPlugin
     public const string PluginGuid =
         "renegadex.silverpine.customgrowables";
     public const string PluginName = "Custom Growables";
-    public const string PluginVersion = "1.9.0";
+    public const string PluginVersion = "1.9.1";
 
     internal static ManualLogSource Log { get; private set; } = null!;
 
     private void Awake()
     {
         Log = Logger;
-        Harmony.CreateAndPatchAll(typeof(Plugin).Assembly, PluginGuid);
+        // Seed serialization is mandatory. Optional native activity hooks must
+        // not prevent the editor or custom packs loading if a mod changes a site.
+        var harmony = new Harmony(PluginGuid);
+        harmony.CreateClassProcessor(typeof(GrowableItemComponentTypeSerializationPatch)).Patch();
+        foreach (Type patch in new[]
+        {
+            typeof(NativeGrowableHarvestPatch), typeof(NativeSeedPlantPatch),
+            typeof(NativeTimedCropMaturePatch), typeof(NativeCropMaturePatch)
+        })
+        {
+            try { harmony.CreateClassProcessor(patch).Patch(); }
+            catch (Exception error) { Logger.LogError($"Native skills hook {patch.Name} failed: {error}"); }
+        }
         ModdingToolsMenu.RegisterSession(
             PluginGuid + ".growable-editor",
             "Growables Editor",
@@ -50,9 +62,8 @@ public sealed class Plugin : BaseUnityPlugin
         CustomItemRegisteredEventArgs arguments)
     {
         if (!CustomItemApi.IsRegistrationComplete) return;
-        // Re-read the stable snapshot so a growable skipped only because one
-        // of its referenced items was deferred can succeed on this pass.
-        GrowableRegistry.RegisterAll(CustomItemApi.GetRegisteredItems());
+        // Retry only definitions waiting for this newly available product.
+        GrowableRegistry.RegisterLate(arguments.Item);
     }
 
 }

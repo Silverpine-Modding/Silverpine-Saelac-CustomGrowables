@@ -18,6 +18,7 @@ internal sealed partial class GrowableEditorUI
     private string packFilter = "", previewMessage = "", librarySearch = "";
     private StagePreviewSource? previewSourceKey;
     private StagePreviewGeometry? previewGeometryKey;
+    private string? previewGeometryError;
     private Vector2 previewScroll, libraryScroll;
     private GUISkin? editorSkin;
     private GUIStyle? editorHeading, editorMuted, editorAction, editorFieldLabel;
@@ -101,7 +102,7 @@ internal sealed partial class GrowableEditorUI
     private void OpenPackPicker() => OpenPicker("Choose pack", packFilter,
         new[] { new PickerOption { Value = "", Label = "All packs" } }.Concat(items.Select(i => i.PackId)
             .Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(id => id).Select(id => new PickerOption
-            { Value = id, Label = id, SearchText = id })), value => packFilter = value);
+            { Value = id, Label = id, SearchText = id })), value => { packFilter = value; ResetSidebar(); });
 
     private void DrawSelectedStageChoice()
     {
@@ -173,14 +174,9 @@ internal sealed partial class GrowableEditorUI
         {
             GrowableStageDefinition stage = definition.stages[i];
             if (stage == null) throw new InvalidDataException("Stages cannot contain null entries.");
-            if (!string.IsNullOrEmpty(stage.cacheId)) continue;
-            string old = stage.CacheSuffix(i);
-            string id = Guid.NewGuid().ToString("N");
-            string next = StageArtIdentity.Suffix(id, i, stage.model, stage.rotation, stage.zoom, stage.resolution);
-            if (!string.IsNullOrWhiteSpace(stage.model))
-                StageCacheMigration.CopyGlbCache(folder, selectedItem.PackId, selectedItem.ItemId, old, next);
-            stage.cacheId = id;
-            MarkDirty();
+            bool newIdentity = string.IsNullOrEmpty(stage.cacheId);
+            StageCacheMigration.Migrate(folder, selectedItem.PackId, selectedItem.ItemId, stage, i);
+            if (newIdentity) MarkDirty();
         }
     }
 
@@ -209,7 +205,7 @@ internal sealed partial class GrowableEditorUI
             {
                 if (CustomItemApi.TryLoadCachedGlbSprite(Path.GetDirectoryName(selectedItem!.SourceJsonPath)!,
                     selectedItem.PackId, selectedItem.ItemId, stage.model!, stage.ModelRotation, stage.zoom,
-                    stage.resolution, "growable_stage_preview", stage.CacheSuffix(selectedStage), out Sprite cached))
+                    stage.resolution, "growable_stage_preview", StageCacheMigration.ReadSuffix(stage, selectedStage), out Sprite cached))
                 { glbPreview = cached; previewOwnsTexture = true; }
                 else previewMessage = "No cached view for these settings. Render this stage's GLB preview.";
             }
@@ -226,14 +222,17 @@ internal sealed partial class GrowableEditorUI
         return path;
     }
 
-    private static Sprite ReadImage(string path)
+    private static Sprite ReadImage(string path, bool thumbnail = false)
     {
         var texture = new Texture2D(2, 2, TextureFormat.ARGB32, false);
         try
         {
-            if (!texture.LoadImage(File.ReadAllBytes(path), false)) throw new InvalidDataException("Image cannot be decoded.");
+            if (!texture.LoadImage(File.ReadAllBytes(path), thumbnail)) throw new InvalidDataException("Image cannot be decoded.");
             texture.filterMode = FilterMode.Point;
-            return Sprite.Create(texture, new Rect(0, 0, texture.width, texture.height), new Vector2(.5f, .5f), 32);
+            Sprite result = Sprite.Create(texture, new Rect(0, 0, texture.width, texture.height),
+                new Vector2(.5f, .5f), 32, 0, SpriteMeshType.FullRect);
+            if (result == null) throw new InvalidDataException("Image could not be converted to a sprite.");
+            return result;
         }
         catch { Destroy(texture); throw; }
     }
@@ -253,25 +252,29 @@ internal sealed partial class GrowableEditorUI
             if (glbPreview != null)
             {
                 var geometry = new StagePreviewGeometry(definition.scale, stage);
-                try
+                if (!previewGeometryKey.HasValue || !previewGeometryKey.Value.Equals(geometry))
                 {
-                    if (!StageArtIdentity.Finite(definition.scale) || definition.scale <= 0 ||
-                        !StageArtIdentity.Finite(stage.scale) || stage.scale <= 0 ||
-                        !StageArtIdentity.Finite(stage.pixelsPerUnit) || stage.pixelsPerUnit <= 0 ||
-                        !StageArtIdentity.Finite(stage.pivotX) || !StageArtIdentity.Finite(stage.pivotY))
-                        throw new InvalidDataException("Enter finite, positive scale and PPU values, and finite pivots.");
-                    StageArtIdentity.ValidateOffset(stage.offsetX, stage.offsetY);
-                    if (previewVisual == null || !previewGeometryKey.HasValue || !previewGeometryKey.Value.Equals(geometry))
+                    if (previewVisual != null) Destroy(previewVisual);
+                    previewVisual = null; previewGeometryKey = geometry; previewGeometryError = null;
+                    try
                     {
-                        if (previewVisual != null) Destroy(previewVisual);
+                        if (!StageArtIdentity.Finite(definition.scale) || definition.scale <= 0 ||
+                            !StageArtIdentity.Finite(stage.scale) || stage.scale <= 0 ||
+                            !StageArtIdentity.Finite(stage.pixelsPerUnit) || stage.pixelsPerUnit <= 0 ||
+                            !StageArtIdentity.Finite(stage.pivotX) || !StageArtIdentity.Finite(stage.pivotY))
+                            throw new InvalidDataException("Enter finite, positive scale and PPU values, and finite pivots.");
+                        StageArtIdentity.ValidateOffset(stage.offsetX, stage.offsetY);
                         previewVisual = GrowableRegistry.CreateStageVisual(glbPreview, stage, definition.scale);
-                        previewGeometryKey = geometry;
                     }
+                    catch (Exception error) { previewGeometryError = error.Message; }
+                }
+                if (previewVisual == null) GUILayout.Label(previewGeometryError ?? "Refresh preview to reload the sprite.");
+                else
+                {
                     DrawWorldPlacement(previewVisual, stage);
-                    GUILayout.Label($"Terrain: 1 × 1 tile\nPlant: {previewVisual.rect.width / previewVisual.pixelsPerUnit * definition.scale * stage.scale:0.###} × " +
+                    GUILayout.Label(previewGeometryError ?? $"Terrain: 1 × 1 tile\nPlant: {previewVisual.rect.width / previewVisual.pixelsPerUnit * definition.scale * stage.scale:0.###} × " +
                         $"{previewVisual.rect.height / previewVisual.pixelsPerUnit * definition.scale * stage.scale:0.###} tiles", editorMuted!);
                 }
-                catch (Exception error) { GUILayout.Label(error.Message); }
             }
             else GUILayout.Label(previewMessage, GUI.skin.box);
             GUILayout.Label("Placement offset · tiles", editorHeading!);
@@ -305,17 +308,29 @@ internal sealed partial class GrowableEditorUI
         float scale = definition!.scale * stage.scale;
         float width = sprite.rect.width / sprite.pixelsPerUnit * scale;
         float height = sprite.rect.height / sprite.pixelsPerUnit * scale;
-        float tile = TerrainTileScreenSize * Mathf.Min(1, rect.width * .86f / (Mathf.Max(1, width) * TerrainTileScreenSize),
-            rect.height * .72f / (Mathf.Max(1, height) * TerrainTileScreenSize));
+        float tile = Mathf.Min(TerrainTileScreenSize, Mathf.Min(
+            rect.width * .86f / Mathf.Max(1, width), rect.height * .72f / Mathf.Max(1, height)));
         Vector2 origin = new(rect.center.x, rect.center.y + rect.height * .12f);
         Rect art = new(origin.x - sprite.pivot.x / sprite.pixelsPerUnit * scale * tile,
             origin.y - (sprite.rect.height - sprite.pivot.y) / sprite.pixelsPerUnit * scale * tile, width * tile, height * tile);
+        Color color = GUI.color;
         GUI.BeginGroup(rect);
-        DrawGrassTerrainTile(new Rect(origin.x - rect.x - tile / 2, origin.y - rect.y - tile / 2, tile, tile));
-        DrawSpriteTexture(sprite, new Rect(art.x - rect.x, art.y - rect.y, art.width, art.height));
-        Color color = GUI.color; GUI.color = new Color(1, .3f, .3f);
-        GUI.DrawTexture(new Rect(origin.x - rect.x - 5, origin.y - rect.y - 5, 10, 10), Texture2D.whiteTexture);
-        GUI.color = color; GUI.EndGroup();
+        try
+        {
+            DrawGrassTerrainTile(new Rect(origin.x - rect.x - tile / 2, origin.y - rect.y - tile / 2, tile, tile));
+            DrawSpriteTexture(sprite, new Rect(art.x - rect.x, art.y - rect.y, art.width, art.height));
+            GUI.color = new Color(1, .3f, .3f);
+            GUI.DrawTexture(new Rect(origin.x - rect.x - 5, origin.y - rect.y - 5, 10, 10), Texture2D.whiteTexture);
+        }
+        catch (UnityException error)
+        {
+            previewGeometryError = "Cannot display this sprite: " + error.Message;
+            Destroy(sprite);
+            previewVisual = null;
+            CancelOffsetDrag();
+            return;
+        }
+        finally { GUI.color = color; GUI.EndGroup(); }
         int control = GUIUtility.GetControlID("growable-offset".GetHashCode(), FocusType.Keyboard, rect);
         Event e = Event.current;
         if (e.type == EventType.MouseDown && e.button == 0 && rect.Contains(e.mousePosition))
@@ -350,20 +365,24 @@ internal sealed partial class GrowableEditorUI
     private void SetOffset(GrowableStageDefinition stage, float x, float y, bool clearNumbers = true)
     {
         if (!StageArtIdentity.Finite(x) || !StageArtIdentity.Finite(y)) { status = "Offsets must be finite."; return; }
-        stage.offsetX = (float)Math.Round(Mathf.Clamp(x, -100, 100), 3);
-        stage.offsetY = (float)Math.Round(Mathf.Clamp(y, -100, 100), 3);
+        float nextX = (float)Math.Round(Mathf.Clamp(x, -100, 100), 3);
+        float nextY = (float)Math.Round(Mathf.Clamp(y, -100, 100), 3);
         if (clearNumbers)
         {
             numberText.Remove("offset.x"); numberText.Remove("offset.y");
             invalidNumbers.Remove("offset.x"); invalidNumbers.Remove("offset.y");
         }
+        if (stage.offsetX == nextX && stage.offsetY == nextY) return;
+        stage.offsetX = nextX; stage.offsetY = nextY;
         MarkDirty();
     }
 
     private void CancelOffsetDrag()
     {
         if (draggedStage == null) return;
-        SetOffset(draggedStage, dragStart.x, dragStart.y); dirty = dragWasDirty; draggedStage = null;
+        draggedStage.offsetX = dragStart.x; draggedStage.offsetY = dragStart.y;
+        numberText.Remove("offset.x"); numberText.Remove("offset.y");
+        dirty = dragWasDirty; draggedStage = null;
         if (GUIUtility.hotControl == offsetControl) GUIUtility.hotControl = 0;
     }
 
@@ -377,7 +396,8 @@ internal sealed partial class GrowableEditorUI
     private void OpenArtLibrary(GrowableStageDefinition stage)
     {
         if (invalidNumbers.Count != 0) { status = "Correct invalid numeric input before changing artwork."; return; }
-        CancelOffsetDrag(); libraryStage = stage; libraryOpen = true; libraryPage = 0; artDeleteConfirmation = null; ReloadArtLibrary();
+        CancelOffsetDrag(); libraryStage = stage; libraryOpen = true; libraryPage = 0; libraryScroll = Vector2.zero;
+        artDeleteConfirmation = null; ReloadArtLibrary();
         GUIUtility.ExitGUI();
     }
     private void ReloadArtLibrary()
@@ -408,8 +428,12 @@ internal sealed partial class GrowableEditorUI
             GUILayout.EndHorizontal(); GUILayout.EndVertical(); return;
         }
         string searchText = GUILayout.TextField(librarySearch);
-        if (searchText != librarySearch) { librarySearch = searchText; libraryPage = 0; ClearLibraryThumbnails(); }
-        if (DrawActionButton("Refresh library", 230)) ReloadArtLibrary();
+        if (searchText != librarySearch)
+        {
+            librarySearch = searchText; libraryPage = 0; libraryScroll = Vector2.zero;
+            ClearLibraryThumbnails(); GUIUtility.ExitGUI();
+        }
+        if (DrawActionButton("Refresh library", 230)) { ReloadArtLibrary(); GUIUtility.ExitGUI(); }
         if (filteredLibraryEntries == null || filteredLibrarySearch != librarySearch)
         {
             filteredLibraryEntries = libraryEntries.Where(e => (e.OriginalName + " " + e.SourceFileName).IndexOf(librarySearch,
@@ -427,9 +451,9 @@ internal sealed partial class GrowableEditorUI
             GUILayout.EndHorizontal();
         }
         GUILayout.EndScrollView(); GUILayout.BeginHorizontal();
-        if (DrawActionButton("◀", 55)) { libraryPage = (libraryPage + pages - 1) % pages; ClearLibraryThumbnails(); }
+        if (DrawActionButton("◀", 55)) { libraryPage = (libraryPage + pages - 1) % pages; libraryScroll = Vector2.zero; ClearLibraryThumbnails(); GUIUtility.ExitGUI(); }
         GUILayout.Label($"Page {libraryPage + 1} / {pages} · {entries.Length} assets");
-        if (DrawActionButton("▶", 55)) { libraryPage = (libraryPage + 1) % pages; ClearLibraryThumbnails(); }
+        if (DrawActionButton("▶", 55)) { libraryPage = (libraryPage + 1) % pages; libraryScroll = Vector2.zero; ClearLibraryThumbnails(); GUIUtility.ExitGUI(); }
         GUILayout.EndHorizontal(); GUILayout.Label(status, editorMuted!); GUILayout.EndVertical();
     }
     private void DrawArtCard(SharedArtInfo entry)
@@ -441,7 +465,12 @@ internal sealed partial class GrowableEditorUI
         if (entry.ViewCount == 4)
         {
             int next = GUILayout.Toolbar(view, new[] { "Front", "Right", "Back", "Left" });
-            if (next != view) { libraryViews[entry.Id] = next; view = next; ClearLibraryThumbnails(); }
+            if (next != view)
+            {
+                string previous = entry.Id + ":" + view;
+                if (libraryThumbnails.Remove(previous, out var old) && old != null) DestroySpriteAndTexture(old);
+                failedThumbnails.Remove(previous); libraryViews[entry.Id] = next; view = next;
+            }
         }
         Rect rect = GUILayoutUtility.GetRect(180, 180, GUILayout.ExpandWidth(true));
         string key = entry.Id + ":" + view;
@@ -451,7 +480,7 @@ internal sealed partial class GrowableEditorUI
             else
             {
                 if (!libraryThumbnails.TryGetValue(key, out Sprite image))
-                    libraryThumbnails[key] = image = ReadImage(SharedArtApi.GetViewPath(entry.Id, view));
+                    libraryThumbnails[key] = image = ReadImage(SharedArtApi.GetViewPath(entry.Id, view), thumbnail: true);
                 float ratio = Mathf.Min(rect.width / image.rect.width, rect.height / image.rect.height);
                 DrawSpriteTexture(image, new Rect(rect.center.x - image.rect.width * ratio / 2,
                     rect.center.y - image.rect.height * ratio / 2, image.rect.width * ratio, image.rect.height * ratio));
@@ -521,6 +550,10 @@ internal sealed partial class GrowableEditorUI
         ClosePicker();
         CancelOffsetDrag(); previewGeneration++; renderingGlbPreview = false;
         ClearGlbPreview(); ClearLibraryThumbnails();
+        libraryEntries.Clear(); libraryViews.Clear(); filteredLibraryEntries = null;
+        sidebarRows.Clear(); harvestLabels.Clear(); seedConflicts.Clear();
+        items.Clear(); growableIds.Clear(); selectedItem = null; definition = null;
+        loadedExtensionJson = null; closeConfirmation = false; ClearNumberInputs();
         fittedText.Clear();
         foreach (Texture2D texture in skinTextures) if (texture != null) Destroy(texture);
         skinTextures.Clear(); if (editorSkin != null) Destroy(editorSkin); editorSkin = null;

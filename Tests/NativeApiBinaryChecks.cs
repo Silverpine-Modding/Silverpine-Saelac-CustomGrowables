@@ -23,6 +23,11 @@ internal static class NativeApiBinaryChecks
                 method.Body.Instructions.Count(i => i.Operand is MethodReference m && m.DeclaringType.FullName == "Inventory" &&
                     m.Name == "TryAddItem" && m.Parameters.Count == 1 && m.Parameters[0].ParameterType.Name == "Item") == 1,
                 "installed native harvest has exactly one supported delivery hook site: " + type);
+            check(method.Body.Instructions.Count(i => i.Operand is MethodReference m &&
+                    m.DeclaringType.Name == "AnimationHelper" && m.Name == "SpawnItemFloatingText" &&
+                    m.HasThis && m.ReturnType.FullName == "System.Void" && m.Parameters.Count == 2 &&
+                    m.Parameters[0].ParameterType.Name == "Item" && m.Parameters[1].ParameterType.FullName == "UnityEngine.Transform") == 1,
+                "installed native harvest has the expected optional pickup message call: " + type);
         }
         var add = game.MainModule.GetType("ResourceNode").Methods.Single(m => m.Name == "AddItem");
         var body = add.Body.Instructions.ToList();

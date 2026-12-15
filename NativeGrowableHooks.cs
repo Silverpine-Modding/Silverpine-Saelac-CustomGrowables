@@ -10,25 +10,29 @@ namespace SilverpineMods.CustomGrowables;
 // No global inventory/Instantiate patches, no per-frame scans, no new save data.
 internal static class NativeGrowableHooks
 {
-    private static readonly FieldInfo CropMature = typeof(Crop).GetField("mature", BindingFlags.NonPublic | BindingFlags.Instance)!;
-    private static readonly FieldInfo CropName = typeof(Crop).GetField("visibleName", BindingFlags.NonPublic | BindingFlags.Instance)!;
+    private static readonly FieldInfo? CropMature = typeof(Crop).GetField("mature", BindingFlags.NonPublic | BindingFlags.Instance);
+    private static readonly FieldInfo? CropName = typeof(Crop).GetField("visibleName", BindingFlags.NonPublic | BindingFlags.Instance);
     private static readonly ConditionalWeakTable<object, HarvestStamp> Harvests = new();
-    private sealed class HarvestStamp { public bool Busy, Delivered; }
+    private sealed class HarvestStamp { public bool Busy, Completed, ShowText; }
 
     internal static bool TryGetInfo(GameObject instance, out GrowableInfo info)
     {
         info = null!;
         if (instance.TryGetComponent<Crop>(out var crop))
         {
-            bool mature = CropMature.GetValue(crop) is true;
+            if (CropMature?.GetValue(crop) is not bool mature) return false;
             info = Info(instance, GrowableKind.NativeCrop, Quality.Normal, mature ? 1 : 0, 2, mature,
-                (string?)CropName.GetValue(crop));
+                CropName?.GetValue(crop) as string);
             return true;
         }
         if (instance.TryGetComponent<InGameTimeCrop>(out _))
         { info = Info(instance, GrowableKind.NativeTimedCrop, Quality.Normal, 0, 2, false); return true; }
-        if (instance.TryGetComponent<ResourceNode>(out var herb) && herb.resourceNodeType == ResourceNodeType.Herb)
-        { info = Info(instance, GrowableKind.NativeHerb, GrowableQuality.Normalize(herb.quality), 0, 1, true); return true; }
+        if (instance.TryGetComponent<ResourceNode>(out var herb))
+        {
+            if (herb.resourceNodeType != ResourceNodeType.Herb) return false;
+            info = Info(instance, GrowableKind.NativeHerb, GrowableQuality.Normalize(herb.quality), 0, 1, true);
+            return true;
+        }
         if (instance.name.StartsWith("prefab_crop_", StringComparison.OrdinalIgnoreCase))
         { info = Info(instance, GrowableKind.NativePlant, Quality.Normal, 0, 1, false); return true; }
         return false;
@@ -47,9 +51,10 @@ internal static class NativeGrowableHooks
     internal static bool Deliver(Inventory inventory, Item item, MonoBehaviour source)
     {
         if (!GrowableApi.HasHarvestListeners || SerializationManager.loadingSave ||
+            source is ResourceNode node && node.resourceNodeType != ResourceNodeType.Herb ||
             !TryGetInfo(source.gameObject, out var info)) return inventory.TryAddItem(item);
         HarvestStamp stamp = Harvests.GetValue(source, _ => new HarvestStamp());
-        if (stamp.Busy || stamp.Delivered) return false;
+        if (stamp.Busy || stamp.Completed) return false;
         stamp.Busy = true;
         try
         {
@@ -60,7 +65,8 @@ internal static class NativeGrowableHooks
                 Plugin.Log.LogWarning("Native harvest modifiers failed; using the original output: " + error);
                 outputs = new List<Item> { item };
             }
-            var added = new List<Item>();
+            var added = GrowableApi.HasHarvestedListeners ? new List<Item>(outputs.Count) : null;
+            bool delivered = false;
             foreach (Item output in outputs)
             {
                 bool accepted;
@@ -70,19 +76,35 @@ internal static class NativeGrowableHooks
                     accepted = inventory.ContainsItem(output);
                     Plugin.Log.LogWarning("Native harvest inventory callback failed: " + error.Message);
                 }
-                if (accepted) added.Add(output);
+                if (accepted) { delivered = true; added?.Add(output); }
             }
             // Native capacity behavior is preserved: rejected items are not
             // magically dropped or reported as granted. Award XP from this event.
-            stamp.Delivered = added.Count > 0 || outputs.Count == 0;
-            GrowableApi.NotifyHarvested(info, inventory, added, new List<Item>());
-            return added.Count > 0;
+            stamp.Completed = true;
+            stamp.ShowText = delivered;
+            if (added != null && delivered) GrowableApi.NotifyHarvested(info, inventory, added, new List<Item>());
+            return delivered;
         }
         finally { stamp.Busy = false; }
     }
 
     internal static bool CanHarvest(MonoBehaviour source) =>
-        !Harvests.TryGetValue(source, out var stamp) || (!stamp.Busy && !stamp.Delivered);
+        !Harvests.TryGetValue(source, out var stamp) || (!stamp.Busy && !stamp.Completed);
+
+    // The game unconditionally displays "+item" even when a skill suppressed
+    // this output or the inventory rejected it. Unobserved and ore paths pass through.
+    internal static void ShowHarvestText(AnimationHelper helper, Item item, Transform owner, MonoBehaviour source)
+    {
+        if (!Harvests.TryGetValue(source, out var stamp))
+        {
+            helper.SpawnItemFloatingText(item, owner);
+            return;
+        }
+        if (!stamp.ShowText) return;
+        // The original method still has to remove the harvested plant.
+        try { helper.SpawnItemFloatingText(item, owner); }
+        catch (Exception error) { Plugin.Log.LogWarning("Native harvest text failed: " + error.Message); }
+    }
 
     [ThreadStatic] private static PlantingScope? planting;
     internal sealed class PlantingScope
@@ -94,8 +116,9 @@ internal static class NativeGrowableHooks
         internal bool SeedWasPresent, Ended;
     }
 
-    internal static PlantingScope BeginPlanting(object closure)
+    internal static PlantingScope? BeginPlanting(object closure)
     {
+        if (planting == null && (!GrowableApi.HasPlantedListeners || SerializationManager.loadingSave)) return null;
         var scope = new PlantingScope { Previous = planting, Actor = Player.Instance == null ? null : Player.Instance.gameObject };
         foreach (FieldInfo field in closure.GetType().GetFields(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance))
             if (field.FieldType == typeof(ItemComponent_Seeds) && field.GetValue(closure) is ItemComponent_Seeds seeds)

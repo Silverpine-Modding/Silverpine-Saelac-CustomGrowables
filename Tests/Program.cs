@@ -96,6 +96,26 @@ Directory.CreateDirectory(folder);
 try
 {
     string file = Path.Combine(folder, "pack.json");
+    string bulkFile = Path.Combine(folder, "bulk.json");
+    var scan = new GrowablePackIndex();
+    File.WriteAllText(bulkFile, JsonConvert.SerializeObject(new
+    {
+        PackId = "my.pack",
+        Items = Enumerable.Range(0, 512).Select(i => new
+        {
+            Id = "Seed" + i, Growable = i % 2 == 0 ? Definition() : null
+        })
+    }));
+    Check(scan.Find(bulkFile, "MY.PACK", "seed0")!.ToObject<GrowableDefinition>()!.harvest![0].minimum == 5,
+        "batched registration matches CIL's case-insensitive pack, item and extension lookup");
+    using (File.Open(bulkFile, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        Check(Enumerable.Range(0, 512).All(i => (scan.Find(bulkFile, "my.pack", "Seed" + i) != null) == (i % 2 == 0)),
+            "512 item lookups reuse one parsed pack without reopening the source file");
+    Reject(() => scan.Find(bulkFile, "wrong.pack", "seed0"), "bulk scans reject renamed source pack IDs");
+    Reject(() => scan.Find(bulkFile, "my.pack", "missing"), "bulk scans reject missing source item IDs");
+    File.WriteAllText(bulkFile, "{\"packId\":\"my.pack\",\"items\":[{\"id\":\"Seed0\"}]}");
+    Check(new GrowablePackIndex().Find(bulkFile, "my.pack", "Seed0") == null,
+        "a new scan sees edits without retaining an old pack snapshot");
     var definition = Definition(); definition.Validate(file, "pack:seed");
     Check(definition.harvest![0].minimum == 5 && definition.IsHarvestReady(1), "five-apple harvest definition remains valid");
     definition.visibleName = multilineName;
@@ -224,6 +244,24 @@ try
     byte[] pngB = { 137, 80, 78, 71, 13, 10, 26, 10, 2 };
     File.WriteAllBytes(Path.Combine(folder, "__growable_stage_0.png"), pngA);
     File.WriteAllText(Path.Combine(folder, "__growable_stage_0.key"), "original-key");
+    var legacyStage = new GrowableStageDefinition { model = "apple.glb" };
+    int filesBefore = Directory.GetFiles(folder).Length;
+    StageCacheMigration.Prepare(legacyStage, 0);
+    string legacyTarget = legacyStage.CacheSuffix(0);
+    Check(StageCacheMigration.ReadSuffix(legacyStage, 0) == "__growable_stage_0" &&
+        Directory.GetFiles(folder).Length == filesBefore && !File.Exists(Path.Combine(folder, legacyTarget + ".png")),
+        "opening a legacy GLB uses its index cache without creating orphan copies");
+    legacyStage.zoom = 2;
+    Check(StageCacheMigration.ReadSuffix(legacyStage, 0) == legacyStage.CacheSuffix(0),
+        "changing legacy settings does not show an unrelated cache-only preview");
+    StageCacheMigration.Migrate(folder, "pack", "item", legacyStage, 3);
+    Check(File.Exists(Path.Combine(folder, legacyTarget + ".png")) &&
+        !File.Exists(Path.Combine(folder, legacyStage.CacheSuffix(3) + ".png")),
+        "migration after a settings edit copies the original PNG only to its original fingerprint");
+    legacyStage.zoom = 1;
+    Check(StageCacheMigration.ReadSuffix(legacyStage, 3) == legacyTarget &&
+        !JsonConvert.SerializeObject(legacyStage).Contains("LegacyCache"),
+        "migrated cache identity survives reordering without serializing editor bookkeeping");
     StageCacheMigration.CopyGlbCache(folder, "pack", "item", "__growable_stage_0", identity);
     Check(File.ReadAllBytes(Path.Combine(folder, identity + ".png")).SequenceEqual(pngA) &&
         File.ReadAllText(Path.Combine(folder, identity + ".key")) == "original-key", "legacy migration preserves both cached image and render key");

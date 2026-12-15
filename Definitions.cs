@@ -201,6 +201,25 @@ internal sealed class GrowableStageDefinition
     [JsonIgnore]
     internal Sprite RuntimeSprite = null!;
 
+    [JsonIgnore]
+    internal (string Source, string Target)? LegacyCache;
+
+    // Allocated only while a missing GLB view is rendering. No world scan or
+    // permanent live-plant index is needed when the async result arrives.
+    [JsonIgnore]
+    internal HashSet<SpriteRenderer>? WaitingRenderers;
+
+    internal void FinishRender(Sprite? rendered)
+    {
+        var waiting = WaitingRenderers;
+        WaitingRenderers = null;
+        if (rendered == null) return;
+        RuntimeSprite = rendered;
+        if (waiting != null)
+            foreach (var renderer in waiting)
+                if (renderer != null) renderer.sprite = rendered;
+    }
+
     internal string CacheSuffix(int index) => StageArtIdentity.Suffix(cacheId, index, model, rotation, zoom, resolution);
 
     [JsonIgnore]

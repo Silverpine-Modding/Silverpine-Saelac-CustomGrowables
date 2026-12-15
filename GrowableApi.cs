@@ -105,6 +105,9 @@ public static class GrowableApi
     }
 
     internal static bool HasGrowthListeners => GrowthChanged != null;
+    internal static bool HasPlantedListeners => Planted != null;
+    internal static bool HasModifiers => PreparingHarvestItem != null;
+    internal static bool HasHarvestedListeners => Harvested != null;
     internal static bool HasHarvestListeners => PreparingHarvestItem != null || Harvested != null;
 
     internal static void NotifyPlanted(GameObject plant, GameObject? actor, Item? seed)
@@ -119,10 +122,16 @@ public static class GrowableApi
         Raise(GrowthChanged, new GrowableGrowthEventArgs(before, after, reason));
     }
 
-    internal static List<Item> PrepareOutput(GrowableInfo plant, Inventory inventory, Item item)
+    internal static List<Item> PrepareOutput(GrowableInfo plant, Inventory inventory, Item item, List<Item>? destination = null)
     {
-        if (PreparingHarvestItem == null || SerializationManager.loadingSave) return new List<Item> { item };
+        if (PreparingHarvestItem == null || SerializationManager.loadingSave)
+        {
+            destination ??= new List<Item>(1);
+            destination.Add(item);
+            return destination;
+        }
         var args = new GrowableHarvestItemEventArgs(plant, inventory, item);
+        Quality original = args.Quality;
         // Isolate failed handlers and their supported mutations. Later subscribers
         // still run, and one broken skills mod cannot consume a crop with no loot.
         foreach (EventHandler<GrowableHarvestItemEventArgs> handler in PreparingHarvestItem.GetInvocationList())
@@ -132,11 +141,15 @@ public static class GrowableApi
             catch (Exception error)
             { args.Count = count; args.Quality = quality; Warn(error); }
             args.Count = Math.Max(0, Math.Min(MaximumOutputCopies, args.Count));
-            if (!Enum.IsDefined(typeof(Quality), args.Quality)) args.Quality = quality;
+            if (!GrowableQuality.IsValid(args.Quality)) args.Quality = quality;
         }
-        if (args.SupportsQuality) item.SetQuality(args.Quality);
-        var outputs = new List<Item>(args.Count);
+        var outputs = destination ?? new List<Item>(args.Count);
+        int first = outputs.Count;
+        // Finish cloning before modifying the original. If a clone fails, the
+        // native fallback can still deliver the untouched original item.
         for (int i = 0; i < args.Count; i++) outputs.Add(i == 0 ? item : item.DeepClone());
+        if (args.SupportsQuality && args.Quality != original)
+            for (int i = outputs.Count - 1; i >= first; i--) outputs[i].SetQuality(args.Quality);
         return outputs;
     }
 

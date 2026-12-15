@@ -44,6 +44,7 @@ namespace UnityEngine
     public class Transform
     {
         public GameObject? gameObject;
+        public Quaternion rotation;
         public Vector3 localPosition, localScale = Vector3.one;
         public Vector3 position
         {
@@ -128,6 +129,7 @@ public class ActionQueue
 public static class GameExtensions
 {
     public static Vector2Int GetVector2IntPosition(this Transform t) => new() { x = (int)t.position.x, y = (int)t.position.y };
+    public static Vector3 ToVector3(this Vector2Int t, float z) => new(t.x, t.y, z);
     public static bool ContainsAnyWordIgnoreCase(this string text, params string[] words) => true;
 }
 public class Item
@@ -138,9 +140,17 @@ public class Item
     public bool TryGetItemComponent<T>(out T result) { result = Components.OfType<T>().FirstOrDefault()!; return result != null; }
     public Item SetQuality(Quality quality) { foreach (var component in Components.OfType<IQualityItemComponent>()) component.Quality = quality; return this; }
     public Inventory inventory = null!;
-    public void RemoveItemFromInventory() => inventory.Items.Remove(this);
+    public bool RejectRemoval, ThrowAfterRemoval;
+    public bool ThrowOnClone;
+    public void RemoveItemFromInventory()
+    {
+        if (RejectRemoval) return;
+        inventory.Items.Remove(this);
+        if (ThrowAfterRemoval) throw new Exception("After removal");
+    }
     public Item DeepClone()
     {
+        if (ThrowOnClone) throw new Exception("Simulated clone failure");
         var clone = new Item { name = name };
         foreach (var component in Components.OfType<IQualityItemComponent>())
             clone.Components.Add(new QualityTestComponent { Quality = component.Quality });
@@ -169,6 +179,7 @@ public class Inventory
     public bool Full, ThrowBeforeAdd, ThrowAfterAdd;
     public Action? Added;
     public bool ContainsItem(Item item) => Items.Contains(item);
+    public bool CanAddItem(Item item) => !Full;
     public bool TryAddItem(Item item)
     {
         if (Full) return false;
@@ -209,24 +220,43 @@ public class AnimationHelper
 {
     public static AnimationHelper Instance = new();
     public bool ThrowEffects;
+    public int FloatingTexts;
     public void SpawnFadeDummy(GameObject target) { if (ThrowEffects) throw new Exception("Effect failure"); }
-    public void SpawnItemFloatingText(Item item, Transform owner) { if (ThrowEffects) throw new Exception("Effect failure"); }
+    public void SpawnItemFloatingText(Item item, Transform owner) { if (ThrowEffects) throw new Exception("Effect failure"); FloatingTexts++; }
 }
 public static class LootDropper
 {
     public static readonly List<Item> Dropped = new();
-    public static void DropLoot(List<Item> items, Vector2Int position) => Dropped.AddRange(items);
+    public static int Limit = int.MaxValue;
+    public static bool ThrowAfterPartial;
+    public static void DropLoot(List<Item> items, Vector2Int position)
+    {
+        var pile = new Inventory();
+        foreach (var item in items.Take(Limit))
+        {
+            pile.TryAddItem(item);
+            Dropped.Add(item);
+        }
+        if (ThrowAfterPartial) throw new Exception("Interrupted native ground delivery");
+    }
 }
 
 // The same bool/float/int/string field types and wire tags used by VersionSafeStorage.
 public class VersionSafeStorage
 {
-    private readonly Dictionary<string, object> values = new();
+    private readonly Dictionary<string, object> storage = new();
+    private Dictionary<string, object> values => storage;
+    public static int MissingReads;
+    private T Get<T>(string name, T fallback)
+    {
+        if (values.TryGetValue(name, out var value)) return (T)value;
+        MissingReads++; return fallback;
+    }
     public void AddToStorage(string name, object value) => values.Add(name, value);
-    public string GetString(string name, string fallback) => values.TryGetValue(name, out var value) ? (string)value : fallback;
-    public float GetFloat(string name, float fallback) => values.TryGetValue(name, out var value) ? (float)value : fallback;
-    public int GetInt(string name, int fallback) => values.TryGetValue(name, out var value) ? (int)value : fallback;
-    public bool GetBool(string name, bool fallback) => values.TryGetValue(name, out var value) ? (bool)value : fallback;
+    public string GetString(string name, string fallback) => Get(name, fallback);
+    public float GetFloat(string name, float fallback) => Get(name, fallback);
+    public int GetInt(string name, int fallback) => Get(name, fallback);
+    public bool GetBool(string name, bool fallback) => Get(name, fallback);
     public void Serialize(BinaryWriter writer)
     {
         writer.Write((byte)values.Count);
@@ -265,13 +295,20 @@ namespace SilverpineMods.CustomGrowables
         internal static readonly Dictionary<string, GrowableDefinition> Definitions = new();
         internal static int Lookups;
         internal static int Planted;
-        internal static bool FailPlant;
+        internal static bool FailPlant, FailCommit;
+        internal static int Committed;
+        internal static GameObject? LastPlant;
         internal static Quality LastPlantedQuality;
         internal static GameObject Plant(GrowableDefinition definition, Vector2Int position, Quality quality = Quality.Normal)
         {
             if (FailPlant) throw new Exception("Plant allocation failed"); Planted++; LastPlantedQuality = quality;
-            var instance = new GameObject(); var plant = instance.AddComponent<CustomGrowable>();
+            var instance = LastPlant = new GameObject(); var plant = instance.AddComponent<CustomGrowable>();
             plant.Configure(definition.QualifiedId); plant.SetSeedQuality(quality); return instance;
+        }
+        internal static void CommitPlant(GameObject plant, GrowableDefinition definition, Vector2Int position)
+        {
+            if (FailCommit) throw new Exception("Activation failed");
+            Committed++;
         }
         internal static bool TryGet(string id, out GrowableDefinition definition)
         { Lookups++; return Definitions.TryGetValue(id, out definition!); }

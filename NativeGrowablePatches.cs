@@ -52,10 +52,20 @@ internal static class NativeGrowableHarvestPatch
         yield return NativeGrowablePatchCode.Method(typeof(ResourceNode), "AddItem");
     }
     private static bool Prefix(UnityEngine.MonoBehaviour __instance) => NativeGrowableHooks.CanHarvest(__instance);
-    private static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions) =>
-        NativeGrowablePatchCode.Replace(instructions,
-            i => i.operand is MethodInfo m && m == NativeGrowablePatchCode.Method(typeof(Inventory), nameof(Inventory.TryAddItem)),
-            nameof(NativeGrowableHooks.Deliver), true);
+    private static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions)
+    {
+        MethodInfo add = NativeGrowablePatchCode.Method(typeof(Inventory), nameof(Inventory.TryAddItem));
+        var patched = NativeGrowablePatchCode.Replace(instructions,
+            i => i.operand is MethodInfo m && m == add, nameof(NativeGrowableHooks.Deliver), true).ToList();
+        MethodInfo? text = typeof(AnimationHelper).GetMethod(nameof(AnimationHelper.SpawnItemFloatingText),
+            new[] { typeof(Item), typeof(UnityEngine.Transform) });
+        bool IsText(CodeInstruction i) => i.operand is MethodInfo m && m == text;
+        // A UI mod can remove or replace floating text. Delivery remains the
+        // mandatory site; don't disable gameplay hooks over a cosmetic call.
+        return patched.Count(IsText) == 1
+            ? NativeGrowablePatchCode.Replace(patched, IsText, nameof(NativeGrowableHooks.ShowHarvestText), true)
+            : patched;
+    }
 }
 
 [HarmonyPatch(typeof(Crop), "Mature")]
@@ -100,7 +110,7 @@ internal static class NativeSeedPlantPatch
         if (candidates.Length != 1) throw new InvalidOperationException("Cannot identify native seed planting completion hook.");
         return candidates[0];
     }
-    private static void Prefix(object __instance, out NativeGrowableHooks.PlantingScope __state) =>
+    private static void Prefix(object __instance, out NativeGrowableHooks.PlantingScope? __state) =>
         __state = NativeGrowableHooks.BeginPlanting(__instance);
     private static Exception? Finalizer(Exception? __exception, NativeGrowableHooks.PlantingScope? __state)
     {

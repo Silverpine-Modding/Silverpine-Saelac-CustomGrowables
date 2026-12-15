@@ -88,9 +88,11 @@ handlers are not a replacement for the normal interaction workflow.
 structurally read-only, and contain only confirmed delivered items. Their item
 instances are game-owned; treat them as read-only too. Rejected deliveries and
 zero-output harvests do not grant a `Harvested` event. Failed output preparation
-does not grant one either. Custom harvest overflow is reported only after its
-ground-drop operation succeeds. Native harvests retain the game's capacity
-behavior: rejected items are not automatically converted into ground drops.
+does not grant one either. Custom harvest overflow reports only items confirmed
+in a ground container, including items recovered after a partial drop. Native
+harvests retain the game's capacity behavior: rejected items are not converted
+into ground drops. With harvest listeners active, suppressed or rejected native
+outputs do not trigger a pickup message.
 
 ### Growth and native coverage
 

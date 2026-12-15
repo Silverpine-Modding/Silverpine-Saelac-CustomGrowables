@@ -9,7 +9,10 @@ internal static class GrowableQuality
     internal const int UpgradeTiers = 6;
 
     internal static Quality Normalize(Quality quality) =>
-        Enum.IsDefined(typeof(Quality), quality) ? quality : Quality.Normal;
+        IsValid(quality) ? quality : Quality.Normal;
+
+    // Silverpine's contiguous seven tiers are also the basis of the bonus math.
+    internal static bool IsValid(Quality quality) => quality >= Quality.Normal && quality <= Quality.Legendary;
 
     internal static Quality FromItem(Item item) =>
         item.TryGetItemComponent<IQualityItemComponent>(out var component)

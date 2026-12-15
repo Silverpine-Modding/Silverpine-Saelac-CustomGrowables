@@ -31,6 +31,21 @@ Custom Growables supports:
 - Save-safe assembly-qualified serialization for the add-on's custom seed
   component.
 
+## Performance and reliability (1.9.1)
+
+- Registration and editor refresh read each pack once per scan. Late item
+  registrations retry only the affected growables. A completed GLB render
+  updates only the plants still waiting for that stage.
+- Planting rechecks the seed and tile at completion. Cancelled interactions
+  cannot collect a harvest, and an uprooting action stops if the plant ripens.
+- Partial ground drops retry only missing products. Skills receive confirmed
+  deliveries, and rejected native products no longer show a pickup message
+  when harvest hooks are active.
+- Discarding or browsing legacy stages no longer copies files. Saving precise
+  offsets no longer causes an immediate unsaved edit.
+
+Existing packs and saves need no conversion. The skills API remains version 1.
+
 ## Skills-mod hooks (1.9.0)
 
 `GrowableApi` provides completed planting and harvesting events, growth-stage
@@ -340,7 +355,8 @@ The editor assigns a stable `cacheId` to each stage. Its CIL cache suffix uses
 that ID and a render-settings fingerprint, not its current list position.
 Reordering/removing stages therefore cannot swap cache-only sprites, and an
 unsaved preview with different settings cannot overwrite a saved stage's art.
-Old index-based caches remain readable; opening the editor copies them to new
+Old index-based caches remain readable. Browsing and discarding are read-only;
+editing the stage list, rendering or saving copies legacy caches to their new
 identities without deleting the originals. IDs are written on Save. New saves
 also record stage IDs to retain stage identity after subsequent reordering.
 

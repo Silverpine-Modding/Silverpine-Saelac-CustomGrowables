@@ -22,6 +22,12 @@ internal static class BinaryChecks
         check(runtime.Methods.Any(m => m.Name == "OnDisable"),
             "plant cleanup also runs when temporarily disabled, not only when destroyed");
         var bootstrap = assembly.MainModule.GetType("SilverpineMods.CustomGrowables.Plugin");
+        var startup = bootstrap.Methods.Single(m => m.Name == "Awake").Body.Instructions;
+        var patches = assembly.MainModule.Types.Where(t => t.CustomAttributes.Any(a =>
+            a.AttributeType.FullName == "HarmonyLib.HarmonyPatch")).ToList();
+        check(patches.Count >= 5 && patches.All(t => startup.Any(i => i.OpCode.Code == Code.Ldtoken &&
+                i.Operand is TypeReference type && type.FullName == t.FullName)),
+            "bootstrap includes every patch class when installing native hooks separately from serialization");
         check(!bootstrap.Methods.Where(m => m.HasBody && (m.Name == "OnDestroy" || m.Name == "OnDisable"))
                 .SelectMany(m => m.Body.Instructions).Any(i => i.Operand is MethodReference m &&
                     (m.Name.StartsWith("Unpatch", StringComparison.Ordinal) ||
@@ -36,6 +42,11 @@ internal static class BinaryChecks
             "stage updates sort directly without calling YSorter before its Awake");
         using var gameAssembly = AssemblyDefinition.ReadAssembly(Path.Combine(game, "Silverpine_Data", "Managed", "Assembly-CSharp.dll"));
         NativeApiBinaryChecks.Run(check, gameAssembly, assembly);
+        var nativeStorage = gameAssembly.MainModule.GetType("VersionSafeStorage");
+        check(nativeStorage.Fields.Any(f => f.Name == "storage" &&
+            f.FieldType.FullName == "System.Collections.Generic.Dictionary`2<System.String,System.Object>") &&
+            Calls(nativeStorage.Methods.Single(m => m.Name == "GetInt"), "LogError"),
+            "installed save storage exposes its key dictionary and logs errors for missing optional fields");
         var nativeSorter = gameAssembly.MainModule.GetType("YSorter");
         var nativeSort = nativeSorter.Methods.Single(m => m.Name == "SetSortingOrder");
         check(nativeSorter.Methods.Single(m => m.Name == "Awake").Body.Instructions.Any(i =>
@@ -46,6 +57,25 @@ internal static class BinaryChecks
                 Calls(nativeSort, "RoundToInt") && Calls(nativeSort, "set_sortingOrder"),
             "installed native YSorter caches its renderer in Awake and uses rounded Y-times-ten plus offset");
         var registry = assembly.MainModule.GetType("SilverpineMods.CustomGrowables.GrowableRegistry");
+        check(!Calls(bootstrap.Methods.Single(m => m.Name == "OnItemRegistered"), "GetRegisteredItems") &&
+              Calls(registry.Methods.Single(m => m.Name == "RegisterLate"), "RegisterAll"),
+            "late item registration does not rebuild the entire CIL snapshot");
+        check(Calls(registry.Methods.Single(m => m.Name == "RegisterAll"), "Find") &&
+              Calls(editor.Methods.Single(m => m.Name == "RefreshItems"), "Find") &&
+              Calls(editor.Methods.Single(m => m.Name == "SaveSelected"), "SetItemExtensionJson"),
+            "registration and editor use batched reads while all extension writes go through Item Loader");
+        check(!registry.NestedTypes.SelectMany(t => t.Methods).Where(m => m.HasBody)
+                .SelectMany(m => m.Body.Instructions).Any(i => i.Operand is GenericInstanceMethod call &&
+                    call.Name == "FindObjectsOfTypeAll" && call.GenericArguments.Any(t => t.Name == "CustomGrowable")),
+            "GLB render completions do not scan all world growables");
+        check(!Calls(editor.Methods.Single(m => m.Name == "GetHarvestItemLabel"), "FirstOrDefault") &&
+              Calls(editor.Methods.Single(m => m.Name == "DrawItemPanel"), "RebuildSidebar"),
+            "editor uses indexed harvest labels and cached sidebar rows");
+        check(!Calls(editor.Methods.Single(m => m.Name == "DrawArtCard"), "ClearLibraryThumbnails"),
+            "changing one art library view does not evict every thumbnail on the page");
+        var tiers = gameAssembly.MainModule.GetType("Quality").Fields.Where(f => f.HasConstant)
+            .Select(f => Convert.ToInt32(f.Constant)).OrderBy(t => t);
+        check(tiers.SequenceEqual(Enumerable.Range(0, 7)), "installed quality tiers are contiguous for fast validation and bonus arithmetic");
         var nativeRendering = registry.Methods.Single(m => m.Name == "ApplyNativeTreeRendering");
         check(Calls(nativeRendering, "get_sharedMaterial") && Calls(nativeRendering, "set_sharedMaterial") &&
                 Calls(nativeRendering, "set_layer") && !Calls(nativeRendering, "get_material"),
@@ -88,13 +118,19 @@ internal static class BinaryChecks
             "multi-tier harvest probabilities are exposed by the editor and validated before registration/save");
         var load = editor.Methods.Single(m => m.Name == "LoadSelected");
         var loadInstructions = load.Body.Instructions.ToList();
-        int migration = loadInstructions.FindIndex(i => i.Operand is MethodReference m && m.Name == "EnsureStageCacheIdentities");
+        int migration = loadInstructions.FindIndex(i => i.Operand is MethodReference m && m.Name == "Prepare" &&
+            m.DeclaringType.Name == "StageCacheMigration");
         int loadedStatus = loadInstructions.FindIndex(i => i.OpCode.Code == Code.Ldstr && Equals(i.Operand, "Loaded "));
         bool WritesDirty(Instruction instruction, Code value) => instruction.OpCode.Code == Code.Stfld &&
             instruction.Operand is FieldReference field && field.Name == "dirty" && instruction.Previous?.OpCode.Code == value;
-        check(migration >= 0 && loadedStatus > migration && loadInstructions.Skip(migration + 1)
+        check(migration >= 0 && !Calls(load, "EnsureStageCacheIdentities") && !Calls(load, "Migrate") &&
+                loadedStatus > migration && loadInstructions.Skip(migration + 1)
                 .Take(loadedStatus - migration - 1).Any(i => WritesDirty(i, Code.Ldc_I4_0)),
-            "loading or discarding legacy stages clears migration-only dirty state before reporting success");
+            "loading or discarding legacy stages is clean and does not write migrated cache files");
+        check(editor.Methods.Single(m => m.Name == "AddDefinition").Body.Instructions.Count(i =>
+                i.Operand is MethodReference m && m.Name == "NewDefaultStage") == 2 &&
+                Calls(editor.Methods.Single(m => m.Name == "NewDefaultStage"), "NewGuid"),
+            "new plants have fresh stage identities before their first preview and cannot inherit old index caches");
         check(Calls(load, "CancelOffsetDrag") && Calls(load, "ClearGlbPreview") && Calls(load, "ClearNumberInputs"),
             "discard clears pending offset drags, previews, and numeric input along with reloading the saved data");
         var headerInstructions = editor.Methods.Single(m => m.Name == "DrawHeader").Body.Instructions.ToList();
